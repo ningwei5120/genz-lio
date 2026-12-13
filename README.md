@@ -27,12 +27,35 @@ rosbag(MID360: /livox/lidar_pc2 + /livox/imu)
 contracts/    export_contract.py（5.1 布局校验）/ keyframe_select.py（5.2 ks）/ evidence.py
 pipeline/     mapping/run_genz.sh（参数化建图）/ optimization/（agt_map_optimization 零修改复用
               + ks_to_package.py 适配器）
-external/     genicp、hba_toolkit 软链 + commit 记录（README.md）
+external/     内置 genicp / hba_toolkit / livox_ros_driver2（含已编译 install/，换机免重编；详见 external/README.md）
 configs/      mid360_pcl.yaml（基线）、mid360.yaml（CustomMsg 变体）
 scripts/      map_bag.sh / select_keyframes.sh / optimize_export.sh / run_complete_mapping.sh
+              / run_mapping.sh / genz_console.sh / setup_external.sh
 tests/        unit / contract / e2e
-docs/         REBUILD_REPORT.md（验收报告）
+docs/         REBUILD_REPORT.md（验收报告）/ UI_CONSOLE_ADAPTATION.md / UI_CONSOLE_USAGE.md
 ```
+
+## 换机器部署（不在本机部署）
+
+三个外部依赖已整包内置（源码 + 已编译 `install/` + HBA 二进制，排除 `.git`、
+`build/` 中间产物与文档图片），不再依赖指向 `~/aicode/*` 的软链：
+
+```bash
+git clone git@github.com:ningwei5120/genz-lio.git
+cd genz-lio
+bash scripts/genz_console.sh    # 直接可用（目标机器仅需 ROS 2 Humble 于 /opt/ros/humble）
+```
+
+- 内置 `install/` 中指向本机其它工作区（tk_mid_panel / FW-mid-ros2 / aurora_ws）的
+  外链前缀已清理，`setup.bash` 按脚本自身位置动态解析路径。
+- 若目标机器路径/ROS 版本不同，重建外部工作区（livox → genicp 顺序，约数分钟）：
+
+```bash
+bash scripts/setup_external.sh all
+```
+
+- 数据（rosbag2 录制）不入库，换机后需拷贝数据集；`install/` 重定位仅保证
+  `bash` 的 `setup.bash`，`.sh/.zsh` 变体不保证。
 
 ## 快速开始
 

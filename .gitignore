@@ -13,11 +13,14 @@ stamps.txt
 session.json
 STOP_MAPPING
 
-# 构建与缓存
-build/
-install/
-log/
-.ros/
+# 构建与缓存（仅仓库根；external/ 下只排除 build/log，保留 install 以便换机器直接运行）
+/build/
+/install/
+/log/
+external/*/build/
+external/*/log/
+external/*/.git/
+external/**/CMakeFiles/
 __pycache__/
 *.pyc
 *.pyo

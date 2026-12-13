@@ -12,8 +12,8 @@
 | `{{MAPPING_CLI}}` 参数 | bag：`<bag> [--out <dir>]`；live：`--live [--out <dir>]`；共用：`--rate --livox-config --robot mid360_pcl\|mid360_custom --publish-freq 5/10/20/50 --frame-id --duration --sensor-stall-seconds --record-topics --setup --domain-id --rviz/--no-rviz --pgo/--no-pgo --lidar-mask=a,b,c,d,e,f --dry-run`。UI 一律传 `--out`（等价于位置参数）。 |
 | `{{OPTIMIZE_CLI}}` | `scripts/optimize_export.sh`（`run` 子命令形式，实现复用 `agt_map_optimization` 编排器） |
 | `{{OPTIMIZE_CLI}}` 参数 | `run --package <导出目录> --voxel <v> --eval-voxel <e> [--skip-loops] [--ascii] [--force]` |
-| `{{SETUP_SCRIPT}}` | `external/genicp/install/setup.bash`（软链 `~/aicode/genicp/install/setup.bash`） |
-| `{{SENSOR_OVERLAY}}` | `external/livox_ros_driver2/install/setup.bash`（软链 `~/aicode/livox`；话题查询时存在才 source） |
+| `{{SETUP_SCRIPT}}` | `external/genicp/install/setup.bash`（依赖已随仓库内置，不再是软链；已清理本机外链前缀，`source` 时按脚本自身位置动态解析） |
+| `{{SENSOR_OVERLAY}}` | `external/livox_ros_driver2/install/setup.bash`（随仓库内置；话题查询时存在才 source） |
 | `{{ROS_DOMAIN}}` | `22`（且 `ROS_LOCALHOST_ONLY=1`；可用 `AGT_GENZ_ROS_DOMAIN` 覆盖，UI 以 `--domain-id` 传给后端） |
 | `{{FINISH_SERVICE}}` | `/mapping/session/finish`（`std_srvs/srv/Trigger`） |
 | `{{SESSION_FILE}}` | `<输出>/session.json`（状态：`preparing`→`ready`→`replaying`/`recording`→`finishing`→`raw_bag_closed`→`draining`→`exporting`→`verifying`→`completed`；异常 `failed`、`cancelled`，`completed` 带 `artifact_path`、`artifact_verified`、`keyframe_count` 等） |
