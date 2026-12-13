@@ -1,0 +1,31 @@
+# 运行产物（建图导出 / 优化证据包 / 原始录制）
+runs/
+*.mcap
+*.db3
+*.db3-shm
+*.db3-wal
+raw_bag/
+agt_opt/
+frames/
+frames_stamps.txt
+pose.jsonl
+stamps.txt
+session.json
+STOP_MAPPING
+
+# 构建与缓存
+build/
+install/
+log/
+.ros/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# 编辑器与临时文件
+.idea/
+.vscode/
+*.swp
+*.tmp
