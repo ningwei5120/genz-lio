@@ -39,6 +39,8 @@ sys.path.insert(0, str(CONTRACTS_DIR))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lidar_mask import MaskError, parse_mask  # noqa: E402
+from frame_tf import load_extrinsic, format_xyz, format_quat  # noqa: E402
+from live_source import HostIpError, require_host_ip_owned  # noqa: E402
 
 SESSION_FILE = 'session.json'
 RAW_BAG_DIR = 'raw_bag'
@@ -291,6 +293,52 @@ def _ros_setup() -> Path:
 # ---------------------------------------------------------------------------
 # 计划（preflight + dry-run 的 JSON）
 # ---------------------------------------------------------------------------
+def check_output(output: Path) -> None:
+    """输出目录前置规则（UI 的预检与这里逐条对齐）。
+
+    拒绝：含引号/换行、已存在且非目录、非空、父路径不可写或不是目录。
+    """
+    if "'" in str(output) or '\n' in str(output):
+        raise PreflightError('输出路径不能包含单引号或换行（GenZ 导出钩子限制）: '
+                             + str(output))
+    if output.exists():
+        if not output.is_dir():
+            raise PreflightError(f'输出路径已存在且不是目录: {output}')
+        if any(output.iterdir()):
+            raise PreflightError(f'输出目录非空，拒绝覆盖: {output}')
+    parent = output.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    if parent.exists() and not parent.is_dir():
+        raise PreflightError(f'输出父路径不是目录: {parent}')
+    if not os.access(parent, os.W_OK):
+        raise PreflightError(f'输出目录不可写: {parent}')
+
+
+def output_inside_input(output: Path, bag_dir: Path | None) -> bool:
+    """输出目录是否落在只读输入（bag）内。"""
+    if bag_dir is None:
+        return False
+    try:
+        return output == bag_dir or output.is_relative_to(bag_dir)
+    except ValueError:
+        return False
+
+
+def _extrinsic_process(config: Path, frame_id: str) -> list[str] | None:
+    """静态外参 TF：body → <frame_id>（LiDAR 在 IMU body 中的位姿）。"""
+    try:
+        translation, quat = load_extrinsic(config)
+    except (OSError, ValueError) as exc:
+        raise PreflightError(f'无法读取外参（{config}）: {exc}') from exc
+    if all(abs(v) < 1e-12 for v in translation) and abs(quat[3] - 1.0) < 1e-12 \
+            and all(abs(v) < 1e-12 for v in quat[:3]):
+        return None  # 恒等外参无需额外静态 TF
+    return ['python3', str(Path(__file__).resolve().parent / 'frame_tf.py'),
+            '--parent', 'body', '--child', frame_id,
+            '--xyz', format_xyz(translation), '--quat', format_quat(quat)]
+
+
 def build_plan(args) -> dict:
     warnings: list[str] = []
     ros_setup = _ros_setup()
@@ -347,19 +395,9 @@ def build_plan(args) -> dict:
     else:
         out_text = out_text or args.output
     output = _resolve(out_text) if out_text else default_output(args)
-    if "'" in str(output) or '\n' in str(output):
-        raise PreflightError('输出路径不能包含单引号或换行（GenZ 导出钩子限制）: '
-                             + str(output))
-    if output.exists():
-        if not output.is_dir():
-            raise PreflightError(f'输出路径已存在且不是目录: {output}')
-        if any(output.iterdir()):
-            raise PreflightError(f'输出目录非空，拒绝覆盖: {output}')
-    parent = output.parent
-    while not parent.exists() and parent != parent.parent:
-        parent = parent.parent
-    if not os.access(parent, os.W_OK):
-        raise PreflightError(f'输出目录不可写: {parent}')
+    check_output(output)
+    if output_inside_input(output, bag_dir):
+        raise PreflightError(f'输出目录不能位于只读输入（数据集）内: {output}（输入 {bag_dir}）')
 
     device = args.robot
     config = (ROOT / 'configs' / ROBOT_CONFIGS[device]) if device in ROBOT_CONFIGS \
@@ -388,11 +426,13 @@ def build_plan(args) -> dict:
             raise PreflightError(f'传感器配置文件不存在: {livox_path}')
         live_info = read_livox_config(livox_path)
         if not args.sensor_sim_bag:
-            hosts = local_ipv4_addresses()
-            if hosts is not None and live_info['host_ip'] not in hosts:
-                raise PreflightError(
-                    f'host_net_info.cmd_data_ip={live_info["host_ip"]} 不在本机地址列表 '
-                    f'{sorted(hosts)}：传感器数据无法到达，请修改 MID360_config.json 或添加该 IP 到网卡')
+            # host IP 归属校验只在真正启动时执行（dry-run 保持纯静态，
+            # 不依赖本机网卡状态：换机器预览计划也能拿到 JSON 计划）。
+            if not args.dry_run:
+                try:
+                    require_host_ip_owned(live_info['host_ip'], str(livox_path))
+                except HostIpError as exc:
+                    raise PreflightError(str(exc)) from exc
             if not any(abs(args.publish_freq - v) < 1e-9 for v in (5, 10, 20, 50)):
                 raise PreflightError(f'发布频率只支持 5/10/20/50 Hz: {args.publish_freq}')
             if not str(args.frame_id).strip():
@@ -431,6 +471,8 @@ def build_plan(args) -> dict:
         genz_cmd += ['--nice', str(nice)]
 
     processes: dict[str, list[str]] = {'genz': genz_cmd}
+    # 回放模式：bag play 发布 /clock，GenZ 节点与 RViz 用同一时间源（use_sim_time）。
+    use_sim_time = not args.live
     if not args.live:
         watchdog = 300.0
         if bag_dir is not None:
@@ -442,6 +484,12 @@ def build_plan(args) -> dict:
     else:
         watchdog = None
 
+    # 静态外参 TF（body → 驱动发布的 frame_id）：rviz 显示原始 LiDAR 帧需要。
+    frame_id = str(args.frame_id).strip() or 'livox_frame'
+    extrinsic_tf = _extrinsic_process(config, frame_id)
+    if extrinsic_tf is not None:
+        processes['extrinsic_tf'] = extrinsic_tf
+
     if mask is not None:
         processes['mask'] = ['python3', str(Path(__file__).resolve().parent / 'lidar_mask_node.py'),
                              '--in-topic', lidar_topic, '--out-topic', MASKED_TOPIC,
@@ -452,12 +500,13 @@ def build_plan(args) -> dict:
         if args.sensor_sim_bag:
             processes['sensor'] = ['ros2', 'bag', 'play', str(_resolve(args.sensor_sim_bag)),
                                    '--rate', '1.0', '--disable-keyboard-controls',
+                                   '--clock',
                                    '--topics', lidar_topic, imu_topic]
         else:
             xfer = '1' if device == 'mid360_custom' else '0'
             processes['driver'] = ['ros2', 'launch', 'mid360_bringup', 'mid360_driver.launch.py',
                                    'config_path:=' + live_info['path'],
-                                   'frame_id:=' + str(args.frame_id).strip(),
+                                   'frame_id:=' + frame_id,
                                    'publish_freq:=' + _gfmt(args.publish_freq),
                                    'xfer_format:=' + xfer, 'multi_topic:=0']
         processes['recorder'] = ['ros2', 'bag', 'record', '-o', str(output / RAW_BAG_DIR),
@@ -489,6 +538,8 @@ def build_plan(args) -> dict:
         'sensor_setup': str(sensor_setup) if sensor_setup else None,
         'domain': args.domain_id,
         'environment': env,
+        'use_sim_time': use_sim_time,
+        'frame_id': frame_id,
         'options': {
             'rate': rate if not args.live else 1.0,
             'duration_seconds': args.duration,
@@ -497,6 +548,8 @@ def build_plan(args) -> dict:
             'rviz': bool(args.rviz),
             'pgo': bool(args.pgo),
             'lidar_mask': args.lidar_mask or None,
+            'use_sim_time': use_sim_time,
+            'extrinsic_tf': extrinsic_tf is not None,
             'resolved_topics': {'lidar': lidar_topic, 'imu': imu_topic},
         },
         'processes': processes,
@@ -519,7 +572,8 @@ def _mask_text(mask) -> str:
 # ---------------------------------------------------------------------------
 def load_ros_env(ros_setup: Path, setup: Path, sensor_setup: Path | None) -> dict[str, str]:
     """在子 shell 中 source 环境脚本并取回完整环境（argv 不拼接用户输入路径）。"""
-    pieces = ['source ' + shlex.quote(str(ros_setup)), 'source ' + shlex.quote(str(setup))]
+    pieces = ['set +u', 'source ' + shlex.quote(str(ros_setup)),
+              'source ' + shlex.quote(str(setup))]
     if sensor_setup is not None:
         pieces.append('source ' + shlex.quote(str(sensor_setup)))
     pieces.append('env -0')
@@ -801,6 +855,14 @@ def run_session(args, plan) -> int:
             pass
 
 
+def describe_exit_code(name: str, code: int) -> str:
+    """已知退出码的友好说明（P3-4）：驱动关闭时 11/-11 是已知崩溃，不影响流程。"""
+    if name in ('driver', 'sensor') and code in (11, -11):
+        return (f'{name} 退出码 {code}：Livox 驱动关闭时的已知退出崩溃，'
+                '不影响已完成的录制/建图流程。')
+    return f'{name} 退出码 {code}'
+
+
 def _stop_all(procs: dict[str, Proc], graceful_recorder: bool = False):
     order = list(procs)
     if graceful_recorder and 'recorder' in procs:
@@ -821,6 +883,15 @@ def _forward_genz(line: str):
 def _run_bag(args, plan, session, procs, env, stop_event, follow_stop, followers) -> int:
     output = Path(plan['output'])
     session.mark('preparing', '启动屏蔽节点与 GenZ-LIO')
+    if 'extrinsic_tf' in plan['processes']:
+        procs['extrinsic_tf'] = Proc('extrinsic_tf', plan['processes']['extrinsic_tf'], env,
+                                     output / LOGS_DIR / 'extrinsic_tf.log',
+                                     lambda line: line.rstrip('\n'))
+        _check_cancel(stop_event)
+        time.sleep(0.5)
+        if procs['extrinsic_tf'].poll() is not None:
+            raise SessionFailed(f'静态外参 TF 启动失败（退出码 {procs["extrinsic_tf"].poll()}），'
+                                '见 logs/extrinsic_tf.log')
     if 'mask' in plan['processes']:
         procs['mask'] = Proc('mask', plan['processes']['mask'], env,
                              output / LOGS_DIR / 'mask.log',
@@ -887,6 +958,15 @@ def _run_bag(args, plan, session, procs, env, stop_event, follow_stop, followers
 
 def _run_live(args, plan, session, procs, env, stop_event, follow_stop, followers) -> int:
     output = Path(plan['output'])
+    if 'extrinsic_tf' in plan['processes']:
+        procs['extrinsic_tf'] = Proc('extrinsic_tf', plan['processes']['extrinsic_tf'], env,
+                                     output / LOGS_DIR / 'extrinsic_tf.log',
+                                     lambda line: line.rstrip('\n'))
+        _check_cancel(stop_event)
+        time.sleep(0.5)
+        if procs['extrinsic_tf'].poll() is not None:
+            raise SessionFailed(f'静态外参 TF 启动失败（退出码 {procs["extrinsic_tf"].poll()}），'
+                                '见 logs/extrinsic_tf.log')
     if 'mask' in plan['processes']:
         procs['mask'] = Proc('mask', plan['processes']['mask'], env,
                              output / LOGS_DIR / 'mask.log',
@@ -958,7 +1038,11 @@ def _run_live(args, plan, session, procs, env, stop_event, follow_stop, follower
         now = time.monotonic()
         for name in (sensor_name, 'recorder', 'genz'):
             if procs[name].poll() is not None:
-                raise SessionFailed(f'{name} 提前退出（退出码 {procs[name].poll()}）— 会话失败')
+                code = procs[name].poll()
+                if name in ('driver', 'sensor') and code in (11, -11):
+                    # 驱动关闭时的已知退出崩溃：追加友好说明后仍按会话失败处理
+                    emit(f'[session] WARN: {describe_exit_code(name, code)}')
+                raise SessionFailed(f'{name} 提前退出（{describe_exit_code(name, code)}）— 会话失败')
         if now - last_touch > 4.0:
             session.touch(f'录制中 · 已导出 {_count_frames(output)} 帧')
             last_touch = now
@@ -1041,15 +1125,27 @@ def _run_streaming(argv: list[str], env: dict[str, str], stop_event: threading.E
     return proc.returncode
 
 
+_NEGATIVE_VALUE = re.compile(r'^-(?:\d|\.\d)')
+
+
+def _is_negative_value(token: str) -> bool:
+    """负数值（-1、-0.5、-40,40,... 等），不误伤 -h/-n 等短选项。"""
+    return bool(_NEGATIVE_VALUE.match(token))
+
+
 def _normalize_argv(argv: list[str]) -> list[str]:
-    """`--lidar-mask -40,40,...`（值为负号开头会被 argparse 误判为选项）→ 等号形式。"""
+    """`--opt -40,40,...`（值以负号开头会被 argparse 误判为选项）→ `--opt=-40,40,...`。
+
+    通用规则：任意 `--option` 后紧跟的负数值 token 都改成等号形式；
+    `-h`/`--help` 和 `--opt=value` 不变。
+    """
     result: list[str] = []
     index = 0
     while index < len(argv):
         item = argv[index]
-        if (item == '--lidar-mask' and index + 1 < len(argv)
-                and argv[index + 1].startswith('-') and not argv[index + 1].startswith('--')):
-            result.append('--lidar-mask=' + argv[index + 1])
+        if (item.startswith('--') and '=' not in item and index + 1 < len(argv)
+                and _is_negative_value(argv[index + 1])):
+            result.append(item + '=' + argv[index + 1])
             index += 2
             continue
         result.append(item)

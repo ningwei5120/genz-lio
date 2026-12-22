@@ -30,6 +30,7 @@ usage() {
   --read-ahead N        回放 read-ahead 队列（默认 100）
   --genz PATH           genicp 仓库根（默认 <项目>/external/genicp）
   --rviz                同时启动 RViz（默认不启动；会话编排器按需传入）
+  --use-sim-time        用 /clock 模拟时间（回放模式；默认：有回放即开，--no-play 关闭）
   --no-play             只启动 GenZ 节点、不回放（在线传感器会话用；数据由驱动发布，
                         收到终止信号后退出）
   -h, --help            显示本帮助
@@ -44,11 +45,12 @@ RATE=1.0 DOMAIN=22 CORES=${CORES:-0-5} NICE=${NICE:-10}
 DURATION=0 START_OFFSET=0 TIMEOUT_S=1750
 LIDAR_TOPIC=/livox/lidar_pc2 IMU_TOPIC=/livox/imu READ_AHEAD=100
 GENZ="$PROJECT_DIR/external/genicp"
-RVIZ=false NO_PLAY=0 PLAY_PID="" PLAY_LIDAR_TOPIC=""
+RVIZ=false NO_PLAY=0 PLAY_PID="" PLAY_LIDAR_TOPIC="" USE_SIM_TIME_ARG=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --rviz) RVIZ=true; shift ;;
+        --use-sim-time) USE_SIM_TIME_ARG=1; shift ;;
         --no-play) NO_PLAY=1; shift ;;
         --bag) BAG=$2; shift 2 ;;
         --out) OUT=$2; shift 2 ;;
@@ -96,9 +98,17 @@ set -u
 export ROS_DOMAIN_ID=$DOMAIN
 export GENZ_EXPORT_DIR=$OUT
 
+# 回放模式用 /clock 模拟时间（bag play --clock 发布）；--no-play（在线）用墙钟。
+USE_SIM_TIME=false
+if [ -n "$USE_SIM_TIME_ARG" ]; then
+    USE_SIM_TIME=true
+elif [ "$NO_PLAY" -eq 0 ]; then
+    USE_SIM_TIME=true
+fi
 taskset -c "$CORES" nice -n "$NICE" ros2 launch genz_lio odometry.launch.py \
     config:="$CONFIG" rviz:="$RVIZ" \
     lidar_topic:="$LIDAR_TOPIC" imu_topic:="$IMU_TOPIC" \
+    use_sim_time:="$USE_SIM_TIME" \
     > "$LOGS/genz.log" 2>&1 &
 NODE_PID=$!
 
@@ -147,6 +157,7 @@ taskset -c "$CORES" nice -n "$NICE" timeout "$PLAY_BUDGET" ros2 bag play "$BAG" 
     --rate "$RATE" --disable-keyboard-controls \
     --read-ahead-queue-size "$READ_AHEAD" \
     --start-offset "$START_OFFSET" \
+    --clock \
     --topics "${PLAY_LIDAR_TOPIC:-$LIDAR_TOPIC}" "$IMU_TOPIC" > "$LOGS/bagplay.log" 2>&1 &
 PLAY_PID=$!
 wait "$PLAY_PID"

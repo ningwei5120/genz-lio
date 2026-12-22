@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -76,6 +78,7 @@ ROS_NODE_PATTERNS = (
     'genz_lio_node', 'ros2 launch genz_lio', 'lidar_mask_node.py',
     'live_supervisor.py', 'livox_ros_driver2_node', 'ros2 launch mid360_bringup',
     'rosbag2_player', 'ros2 bag play', 'ros2 bag record', 'rviz2',
+    'frame_tf.py', 'genz_sensor_extrinsic_tf',
 )
 
 FINISH_SERVICE = '/mapping/session/finish'
@@ -99,6 +102,19 @@ def sensor_overlay(root: Path) -> Path:
 
 def rviz_config(root: Path) -> Path:
     return root / 'pipeline' / 'mapping' / 'rviz' / 'genz_lio_ros2.rviz'
+
+
+def livox_default_templates(root: Path) -> Path:
+    return root / 'configs' / 'livox'
+
+
+def _load_live_source_module():
+    """延迟导入在线网络检查模块（不依赖 ROS）。"""
+    mapping_dir = Path(__file__).resolve().parents[3] / 'pipeline' / 'mapping'
+    if str(mapping_dir) not in sys.path:
+        sys.path.insert(0, str(mapping_dir))
+    import live_source  # noqa: WPS433
+    return live_source
 
 
 def mapping_cli(root: Path) -> Path:
@@ -172,7 +188,7 @@ def build_mapping_arguments(values: MappingValues, *, root: Path, domain: int,
         topics = values.record_topics.strip()
         if topics:
             args += ['--record-topics', topics]
-    else:
+    elif values.mode == 'bag':
         bag = values.bag.strip()
         if not bag or not Path(bag).is_dir():
             return BuildResult(None, '请先选择数据集目录（包含 metadata.yaml）。')
@@ -180,10 +196,14 @@ def build_mapping_arguments(values: MappingValues, *, root: Path, domain: int,
         if values.output.strip():
             args += ['--out', values.output.strip()]
         args += ['--rate', _g(values.rate)]
+    elif values.mode == 'optimize':
+        return BuildResult(None, '离线优化不是建图模式；请切到「离线优化」并运行优化。')
+    else:
+        return BuildResult(None, f'未知运行模式：{values.mode!r}（可选 live / bag / optimize）。')
     args += ['--setup', setup_script(root), '--domain-id', str(domain)]
     args += ['--rviz' if values.rviz else '--no-rviz']
     args += ['--pgo' if values.pgo else '--no-pgo']
-    if values.mask is not None:
+    if values.mode in ('live', 'bag') and values.mask is not None:
         # 值以负号开头（如 -40,40,...）时 argparse 会误判为选项，故用等号形式传递。
         args.append('--lidar-mask=' + ','.join(_g(v) for v in values.mask))
     if dry_run:
@@ -265,6 +285,7 @@ class Console(QMainWindow):
         self.rviz_process: QProcess | None = None
         self._topic_proc: QProcess | None = None
         self._draft: QProcess | None = None
+        self._optimize_cancelled = False
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll_session)
@@ -402,10 +423,15 @@ class Console(QMainWindow):
         rows.addWidget(QLabel('Livox 配置 JSON'), 0, 0)
         self.livox_edit = QLineEdit()
         self.livox_edit.setPlaceholderText('必填：MID360_config.json（含 host/lidar IP）')
+        self.livox_edit.setText(self._default_livox_config())
         rows.addWidget(self.livox_edit, 0, 1, 1, 2)
         browse = QPushButton('选择配置')
         browse.clicked.connect(self._choose_livox)
         rows.addWidget(browse, 0, 3)
+        self.probe_button = QPushButton('检测传感器 IP')
+        self.probe_button.setObjectName('accent')
+        self.probe_button.clicked.connect(self._probe_sensor_ip)
+        rows.addWidget(self.probe_button, 0, 4)
         rows.addWidget(QLabel('设备/消息格式'), 1, 0)
         self.robot_combo = QComboBox()
         self.robot_combo.addItem('mid360_pcl（PointCloud2 基线）', 'mid360_pcl')
@@ -685,6 +711,7 @@ class Console(QMainWindow):
         self.finish_button.setVisible(mode == 'live')
         self.finish_button.setEnabled(mode == 'live' and self.process is not None)
         self.open_output_button.setVisible(mode in ('live', 'bag'))
+        self.preview_button.setText('预览计划（dry-run）')
         self._update_status_bar()
 
     # ---------- 选择器 ----------
@@ -699,6 +726,39 @@ class Console(QMainWindow):
         if path:
             self.livox_edit.setText(path)
 
+    def _default_livox_config(self) -> str:
+        """预选第一个 host IP 属于本机网卡的配置；都没有时留空（P3-3）。"""
+        directory = livox_default_templates(self.root)
+        try:
+            candidates = sorted(directory.glob('*.json'))
+        except OSError:
+            return ''
+        module = _load_live_source_module()
+        for candidate in candidates:
+            try:
+                config = module.read_sensor_config(candidate)
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if config['host_ip'] and module.host_ip_owned(config['host_ip']):
+                return str(candidate)
+        return ''
+
+    def _probe_sensor_ip(self):
+        """传感器 IP 自诊断：host IP 归属 → 网卡 → ARP 邻居 → 线索（P1-10）。"""
+        config = self.livox_edit.text().strip()
+        if not config or not Path(config).is_file():
+            QMessageBox.warning(self, '提示', '检测前需要先选择 Livox 配置 JSON'
+                                              '（项目内默认样例见 configs/livox/）。')
+            return
+        module = _load_live_source_module()
+        report = module.probe_sensor_ip(config)
+        text = module.format_probe_report(report)
+        self.log.append(f'\n检测传感器 IP：{config}\n{text}')
+        if report['ok']:
+            QMessageBox.information(self, '检测通过', text)
+        else:
+            QMessageBox.warning(self, '检测发现问题', text)
+
     def _choose_bag(self):
         path = QFileDialog.getExistingDirectory(self, '选择 rosbag2 数据集目录')
         if path:
@@ -710,7 +770,7 @@ class Console(QMainWindow):
             self.package_edit.setText(path)
 
     def _open_output(self):
-        text = self.output_edit.text().strip()
+        text = self.output_edit.text().strip() or self._detected_output()
         if not text:
             QMessageBox.information(self, '提示', '尚未设置输出目录；留空时由 CLI 自动生成时间戳目录。')
             return
@@ -718,6 +778,59 @@ class Console(QMainWindow):
             QMessageBox.information(self, '提示', f'输出目录不存在：{text}（尚未开始建图或路径有误）。')
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(text))
+
+    def _detected_output(self) -> str:
+        """输出框留空时从会话日志 `Output: <dir>` 反查自动生成的时间戳目录（P1-6）。"""
+        text = self.output_edit.text().strip()
+        if text:
+            return text
+        match = re.search(r'^Output: (.+)$', self.log.toPlainText(), re.M)
+        if match:
+            candidate = Path(match.group(1).strip())
+            if (candidate / 'session.json').is_file():
+                return str(candidate)
+        return ''
+
+    def _output_dir_problem(self) -> str | None:
+        """与后端 preflight.check_output 同规则的提前拦截（P0-6）。
+
+        拒绝：引号/反斜杠/换行、输出落在只读输入内、已存在且非目录、非空、父路径不是目录。
+        """
+        text = self.output_edit.text().strip()
+        if not text:
+            return None  # 留空由 CLI 自动生成时间戳目录
+        if any(character in text for character in ('"', "'", '\\', '\n', '\r')):
+            return ('输出路径不能包含引号、反斜杠或换行符'
+                    '（后端 PGO 状态协议限制）。')
+        path = Path(text).expanduser().resolve()
+        source = self._input_path()
+        if source is not None and (path == source or path.is_relative_to(source)):
+            return (f'输出不能落在只读输入目录内（{source}）；'
+                    '请选择其外的目录或留空自动生成。')
+        if path.exists():
+            if not path.is_dir():
+                return f'输出位置已存在且不是目录：{text}；请选择新的目录或留空自动生成。'
+            if any(path.iterdir()):
+                return (f'输出目录已存在且非空：{text}\n'
+                        '后端 preflight 会拒绝覆盖已有内容。请留空（自动生成时间戳目录），'
+                        '或选择一个新目录。')
+            return None
+        ancestor = path.parent
+        while not ancestor.exists() and ancestor != ancestor.parent:
+            ancestor = ancestor.parent
+        if ancestor.exists() and not ancestor.is_dir():
+            return f'输出父路径不是目录：{ancestor}；请检查上级路径。'
+        return None
+
+    def _input_path(self) -> Path | None:
+        """当前模式的只读输入目录（bag），用于「输出不得落在输入内」拦截。"""
+        if self.current_mode() == 'bag':
+            bag = self.bag_edit.text().strip()
+            if bag:
+                candidate = Path(bag).expanduser()
+                if candidate.exists():
+                    return candidate.resolve()
+        return None
 
     def _bundle_dir(self) -> Path | None:
         package = self.package_edit.text().strip()
@@ -798,7 +911,7 @@ class Console(QMainWindow):
         proc.setProcessEnvironment(env)
         overlay = sensor_overlay(self.root)
         source_overlay = (f'source "{overlay}" && ' if overlay.is_file() else '')
-        command = (f'source /opt/ros/humble/setup.bash && {source_overlay}'
+        command = (f'set +u && source /opt/ros/humble/setup.bash && {source_overlay}'
                    f'source "{setup_script(self.root)}" && ros2 topic list -t')
         self.log.append(f'$ {command}')
         proc.start('bash', ['-lc', command])
@@ -823,6 +936,10 @@ class Console(QMainWindow):
 
     # ---------- 参数构建（窗口包装；纯函数见模块级 build_*） ----------
     def _build_mapping_arguments(self, dry_run: bool = False) -> list[str] | None:
+        problem = self._output_dir_problem()
+        if problem is not None:
+            QMessageBox.warning(self, '提示', problem)
+            return None
         result = build_mapping_arguments(self._mapping_values(), root=self.root,
                                          domain=ROS_DOMAIN, dry_run=dry_run)
         if result.args is None:
@@ -855,15 +972,34 @@ class Console(QMainWindow):
             QMessageBox.critical(self, 'dry-run 失败',
                                  (result.stderr or '').strip() or f'退出码 {result.returncode}')
             return
+        mode_title = {'live': '在线建图计划', 'bag': '数据集建图计划'}.get(
+            self.current_mode(), '建图计划')
         box = QMessageBox(self)
-        box.setWindowTitle('建图计划（dry-run，不启动任何节点）')
+        box.setWindowTitle(f'{mode_title}（dry-run，不启动任何节点）')
         box.setText('命令：' + shlex.join(args))
         box.setDetailedText(result.stdout)
         box.exec_()
 
     # ---------- 建图进程 ----------
+    @staticmethod
+    def _interrupt_process(process: QProcess) -> None:
+        """优先 SIGINT（优雅收尾）；pid 不可用时回退 terminate（P1-1/P1-2）。"""
+        pid = process.processId() if hasattr(process, 'processId') else 0
+        if pid and pid > 0:
+            try:
+                os.kill(pid, signal.SIGINT)
+                return
+            except (OSError, ValueError, ProcessLookupError):
+                pass
+        terminate = getattr(process, 'terminate', None)
+        if callable(terminate):
+            terminate()
+
     def _start(self):
         if self.process is not None:
+            return
+        if self.optimize_process is not None:
+            QMessageBox.warning(self, '提示', '优化进程进行中：请先停止优化，再开始建图。')
             return
         args = self._build_mapping_arguments()
         if args is None:
@@ -875,18 +1011,23 @@ class Console(QMainWindow):
         self.process.setProcessChannelMode(QProcess.MergedChannels)
         self.process.readyReadStandardOutput.connect(self._read_output)
         self.process.finished.connect(self._finished)
-        self.process.start('bash', ['-lc', shlex.join(args)])
+        self.process.start('bash', ['-lc', 'exec ' + shlex.join(args)])
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.finish_button.setEnabled(self.current_mode() == 'live')
+        self.mode_combo.setEnabled(False)
+        self._update_status_bar()
 
     def _stop(self):
         if self.process is not None:
-            self.process.terminate()
+            # SIGINT（等同 Ctrl+C）让 ros2 launch/session 优雅收尾；
+            # SIGTERM 会直接杀掉包装器，可能留下孤儿节点。
+            self._interrupt_process(self.process)
             self.state_label.setText('正在停止')
 
     def _finish_live(self):
-        command = (f'source /opt/ros/humble/setup.bash && source "{setup_script(self.root)}" && '
+        command = (f'set +u && source /opt/ros/humble/setup.bash && '
+                   f'source "{setup_script(self.root)}" && '
                    f'ros2 service call {FINISH_SERVICE} std_srvs/srv/Trigger "{{}}"')
         self.log.append(f'$ {command}')
         self.log.append(f'请求结束在线录制（{FINISH_SERVICE}，domain {ROS_DOMAIN}）…')
@@ -901,16 +1042,25 @@ class Console(QMainWindow):
             f'\n[结束录制服务] exit={code}\n'
             + bytes(proc.readAllStandardOutput()).decode(errors='replace')))
 
+    def _rviz_command(self) -> str:
+        """RViz 直连本体（不经过 `ros2 run` 包装器）；回放模式追加 sim time（P0-4/P1-2）。"""
+        config = rviz_config(self.root)
+        extra = (' --ros-args -p use_sim_time:=true'
+                 if self.current_mode() == 'bag' else '')
+        return ('set +u && '
+                f'source /opt/ros/humble/setup.bash && '
+                f'source "{setup_script(self.root)}" && '
+                f'exec rviz2 -d "{config}"{extra}')
+
     def _toggle_rviz(self):
         if self.rviz_process is not None and self.rviz_process.state() != QProcess.NotRunning:
             self.rviz_process.terminate()
+            self.rviz_process = None
             self.rviz_button.setText('打开 RViz')
             self.log.append('已关闭 RViz')
             self._update_status_bar()
             return
-        config = rviz_config(self.root)
-        command = (f'source /opt/ros/humble/setup.bash && '
-                   f'source "{setup_script(self.root)}" && exec ros2 run rviz2 rviz2 -d "{config}"')
+        command = self._rviz_command()
         self.rviz_process = QProcess(self)
         self.rviz_process.setProcessChannelMode(QProcess.MergedChannels)
         env = QProcessEnvironment.systemEnvironment()
@@ -931,15 +1081,35 @@ class Console(QMainWindow):
                                               '正在运行的建图会被取消。继续？') != QMessageBox.Yes:
             return
         if self.process is not None:
-            self.process.terminate()
+            self._interrupt_process(self.process)
+            self.process = None
         if self.optimize_process is not None:
-            self.optimize_process.terminate()
+            self._optimize_cancelled = True
+            terminate = getattr(self.optimize_process, 'terminate', None)
+            if callable(terminate):
+                terminate()
+            self.optimize_process = None
         if self.rviz_process is not None:
-            self.rviz_process.terminate()
+            terminate = getattr(self.rviz_process, 'terminate', None)
+            if callable(terminate):
+                terminate()
+            self.rviz_process = None
         for pattern in ROS_NODE_PATTERNS:
             QProcess.execute('pkill', ['-f', pattern])
         self.log.append('已清理本机映射相关 ROS 节点')
-        self.state_label.setText('空闲')
+        self._reset_controls()
+
+    def _reset_controls(self):
+        """清理后把 UI 控件状态全部复位（P1-1）。"""
+        self.rviz_button.setText('打开 RViz')
+        self.start_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
+        self.finish_button.setEnabled(False)
+        self.optimize_start_button.setEnabled(True)
+        self.optimize_stop_button.setEnabled(False)
+        self.mode_combo.setEnabled(True)
+        self._reset_session_view()
+        self._update_mode()
 
     def _read_output(self):
         data = bytes(self.process.readAllStandardOutput()).decode(errors='replace')
@@ -953,6 +1123,7 @@ class Console(QMainWindow):
         self.start_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.finish_button.setEnabled(False)
+        self.mode_combo.setEnabled(True)
         status = self._terminal_session_status()
         if status == 'completed':
             self.state_label.setText('建图完成')
@@ -965,26 +1136,33 @@ class Console(QMainWindow):
             self.state_label.setText('空闲')
         else:
             self.state_label.setText('建图失败')
+        self._update_mode()
 
     # ---------- 优化进程 ----------
     def _start_optimize(self):
         if self.optimize_process is not None:
             return
+        if self.process is not None:
+            QMessageBox.warning(self, '提示', '建图会话进行中：请先停止会话，再运行优化。')
+            return
         args = self._build_optimize_arguments()
         if args is None:
             return
+        self._optimize_cancelled = False
         self.log.append(f'\n$ {shlex.join(args)}')
         self.state_label.setText('优化中')
         self.optimize_process = QProcess(self)
         self.optimize_process.setProcessChannelMode(QProcess.MergedChannels)
         self.optimize_process.readyReadStandardOutput.connect(self._read_optimize_output)
         self.optimize_process.finished.connect(self._optimize_finished)
-        self.optimize_process.start('bash', ['-lc', shlex.join(args)])
+        self.optimize_process.start('bash', ['-lc', 'exec ' + shlex.join(args)])
         self.optimize_start_button.setEnabled(False)
         self.optimize_stop_button.setEnabled(True)
+        self.mode_combo.setEnabled(False)
 
     def _stop_optimize(self):
         if self.optimize_process is not None:
+            self._optimize_cancelled = True
             self.optimize_process.terminate()
             self.state_label.setText('正在停止优化')
 
@@ -999,13 +1177,18 @@ class Console(QMainWindow):
         self.optimize_process = None
         self.optimize_start_button.setEnabled(True)
         self.optimize_stop_button.setEnabled(False)
+        self.mode_combo.setEnabled(True)
         bundle = self._bundle_dir()
         metrics = bundle / 'eval' / 'metrics.json' if bundle else None
         if code == 0 and metrics is not None and metrics.is_file():
             self.state_label.setText('优化完成')
             self.stage_label.setText(f'优化完成 · {metrics}')
+        elif self._optimize_cancelled:
+            self.state_label.setText('已停止优化')
+            self.stage_label.setText('已停止优化（用户取消）')
         else:
             self.state_label.setText('优化失败' if code != 0 else '空闲')
+        self._optimize_cancelled = False
 
     # ---------- 共享状态 ----------
     def _update_status_bar(self):
@@ -1043,7 +1226,7 @@ class Console(QMainWindow):
     def _poll_session(self):
         if self.current_mode() == 'optimize':
             return
-        output = self.output_edit.text().strip()
+        output = self._detected_output()
         if not output:
             if self.process is None:
                 self._reset_session_view()

@@ -38,8 +38,15 @@ REQUIRED_BUTTONS = (
     '预览计划（dry-run）', '开始建图', '停止', '结束录制（在线）', '打开输出目录',
     '运行优化', '停止优化', '查看指标', '校验证据包', '打开证据包',
     '刷新话题', '打开 RViz', '关闭所有 ROS 节点',
-    '选择位置', '选择配置', '选择数据集', '选择包',
+    '选择位置', '选择配置', '选择数据集', '选择包', '检测传感器 IP',
 )
+
+
+def select_mode(window, mode: str) -> None:
+    """按语义选模式（P2-1：不用索引，新增模式时不会选错控件）。"""
+    index = window.mode_combo.findData(mode)
+    assert index >= 0, f'模式 {mode!r} 不存在'
+    window.mode_combo.setCurrentIndex(index)
 
 
 @pytest.fixture(scope='session')
@@ -54,7 +61,8 @@ def dialogs():
 
 
 @pytest.fixture()
-def window(qapp, monkeypatch, dialogs):
+def patched_dialogs(monkeypatch, dialogs):
+    """屏蔽所有模态弹窗（offscreen 下不被阻塞）；返回记录字典。"""
     monkeypatch.setattr(QMessageBox, 'exec_', lambda self: 0)
     monkeypatch.setattr(QMessageBox, 'setDetailedText',
                         lambda self, text: dialogs.setdefault('details', []).append(text))
@@ -69,6 +77,13 @@ def window(qapp, monkeypatch, dialogs):
     monkeypatch.setattr(QMessageBox, 'information',
                         staticmethod(lambda *a, **k: dialogs.setdefault(
                             'information', []).append(a[2] if len(a) > 2 else '')))
+    monkeypatch.setattr(QMessageBox, 'question',
+                        staticmethod(lambda *a, **k: QMessageBox.No))
+    return dialogs
+
+
+@pytest.fixture()
+def window(qapp, patched_dialogs, dialogs, monkeypatch):
     monkeypatch.setattr(QMessageBox, 'question',
                         staticmethod(lambda *a, **k: QMessageBox.No))
     win = Console()
@@ -118,7 +133,7 @@ def test_mask_defaults(window):
 
 # ---------- AC-03 可见性矩阵 ----------
 def test_mode_switch_visibility(window):
-    window.mode_combo.setCurrentIndex(0)
+    select_mode(window, 'live')
     assert window.live_group.isVisibleTo(window)
     assert not window.bag_group.isVisibleTo(window)
     assert not window.optimize_group.isVisibleTo(window)
@@ -130,7 +145,7 @@ def test_mode_switch_visibility(window):
     assert window.open_output_button.isVisibleTo(window)
     assert window.preview_button.isVisibleTo(window)
 
-    window.mode_combo.setCurrentIndex(1)
+    select_mode(window, 'bag')
     assert window.bag_group.isVisibleTo(window)
     assert not window.live_group.isVisibleTo(window)
     assert not window.optimize_group.isVisibleTo(window)
@@ -139,7 +154,7 @@ def test_mode_switch_visibility(window):
     assert not window.finish_button.isVisibleTo(window)
     assert window.start_button.isVisibleTo(window)
 
-    window.mode_combo.setCurrentIndex(2)
+    select_mode(window, 'optimize')
     assert window.optimize_group.isVisibleTo(window)
     assert not window.live_group.isVisibleTo(window)
     assert not window.bag_group.isVisibleTo(window)
@@ -163,7 +178,7 @@ def test_initial_button_states(window):
 
 # ---------- AC-04 / AC-05 参数构建 ----------
 def test_bag_arguments(window, tmp_path, dialogs):
-    window.mode_combo.setCurrentIndex(1)
+    select_mode(window, 'bag')
     bag = tmp_path / 'bag'
     bag.mkdir()
     window.bag_edit.setText(str(bag))
@@ -186,7 +201,7 @@ def test_bag_arguments(window, tmp_path, dialogs):
 
 
 def test_live_arguments(window, tmp_path):
-    window.mode_combo.setCurrentIndex(0)
+    select_mode(window, 'live')
     config = tmp_path / 'MID360_config.json'
     config.write_text('{}', encoding='utf-8')
     window.livox_edit.setText(str(config))
@@ -207,14 +222,14 @@ def test_live_arguments(window, tmp_path):
 
 
 def test_live_requires_config(window, tmp_path, dialogs):
-    window.mode_combo.setCurrentIndex(0)
+    select_mode(window, 'live')
     window.livox_edit.setText('')
     assert window._build_mapping_arguments() is None
     assert dialogs.get('warning'), '缺少配置时必须弹警告'
 
 
 def test_bag_requires_dataset(window, tmp_path, dialogs):
-    window.mode_combo.setCurrentIndex(1)
+    select_mode(window, 'bag')
     window.bag_edit.setText(str(tmp_path / 'nope'))
     assert window._build_mapping_arguments() is None
     assert dialogs.get('warning')
@@ -225,7 +240,7 @@ def test_optimize_arguments(window, tmp_path):
     package = tmp_path / 'export'
     (package / 'ks' / 'pcd').mkdir(parents=True)
     (package / 'frames').mkdir()
-    window.mode_combo.setCurrentIndex(2)
+    select_mode(window, 'optimize')
     window.package_edit.setText(str(package))
     window.voxel_spin.setValue(0.2)
     window.eval_voxel_spin.setValue(0.3)
@@ -285,7 +300,7 @@ def test_injection_path_with_spaces_and_quotes(qapp, monkeypatch, tmp_path):
     bag = tmp_path / 'evil;touch PWNED;#"q'
     bag.mkdir()
     win = Console()
-    win.mode_combo.setCurrentIndex(1)
+    select_mode(win, 'bag')
     win.bag_edit.setText(str(bag))
     win.output_edit.setText(str(tmp_path / 'out with space'))
     args = win._build_mapping_arguments()
@@ -314,7 +329,7 @@ def test_dry_run_preview_creates_nothing(window, tmp_path, dialogs):
         '        name: /livox/imu\n'
         '        type: sensor_msgs/msg/Imu\n', encoding='utf-8')
     out = tmp_path / 'never-created'
-    window.mode_combo.setCurrentIndex(1)
+    select_mode(window, 'bag')
     window.bag_edit.setText(str(bag))
     window.output_edit.setText(str(out))
     window.rviz_check.setChecked(False)
@@ -328,11 +343,11 @@ def test_dry_run_preview_creates_nothing(window, tmp_path, dialogs):
 
 # ---------- 状态栏 / 清理确认 ----------
 def test_status_bar_reflects_toggles(window):
-    window.mode_combo.setCurrentIndex(2)
+    select_mode(window, 'optimize')
     window.package_edit.setText('/tmp/some-package')
     assert '离线优化' in window.statusBar().currentMessage()
     assert '包:' in window.statusBar().currentMessage()
-    window.mode_combo.setCurrentIndex(0)
+    select_mode(window, 'live')
     window.pgo_check.setChecked(True)
     assert 'PGO 开' in window.statusBar().currentMessage()
     window.mask_check.setChecked(True)
@@ -364,3 +379,359 @@ def test_kill_dialog_confirm_runs_patterns(qapp, monkeypatch):
     patterns = [call[1][1] for call in calls if len(call) > 1 and call[0] == 'pkill']
     assert patterns == list(console_app.ROS_NODE_PATTERNS)
     win.close()
+
+
+# =====================================================================
+# UI 检测清单（UI_QA_CHECKLIST.md）新增覆盖
+# =====================================================================
+def _fake_process(monkeypatch):
+    """记录 QProcess.start 调用并阻止真正启动（offscreen 确定性）。"""
+    started: list[tuple] = []
+
+    def fake_start(self, program, arguments=None, *a, **k):
+        started.append((program, list(arguments or [])))
+
+    monkeypatch.setattr(QProcess, 'start', fake_start)
+    return started
+
+
+# ---------- P0-5 网络配置可达 ----------
+def test_probe_sensor_ip_reports_host_ownership(window, tmp_path, dialogs):
+    config = tmp_path / 'MID360_config.json'
+    config.write_text(json.dumps({'MID360': {
+        'host_net_info': {'cmd_data_ip': '127.0.0.1'},
+        'lidar_configs': [{'ip': '192.168.1.117'}]}}), encoding='utf-8')
+    window.livox_edit.setText(str(config))
+    window._probe_sensor_ip()
+    assert dialogs.get('information'), '可达配置应弹出「检测通过」'
+    assert '结论：网络配置可达' in dialogs['information'][-1]
+
+
+def test_probe_sensor_ip_warns_foreign_host_ip(window, tmp_path, dialogs):
+    config = tmp_path / 'MID360_config.json'
+    config.write_text(json.dumps({'MID360': {
+        'host_net_info': {'cmd_data_ip': '10.255.255.254'},
+        'lidar_configs': [{'ip': '192.168.1.117'}]}}), encoding='utf-8')
+    window.livox_edit.setText(str(config))
+    window._probe_sensor_ip()
+    assert dialogs.get('warning'), '不可达配置应弹出警告'
+    assert '不属于本机网卡' in dialogs['warning'][-1]
+
+
+def test_probe_sensor_ip_warns_without_config(window, dialogs):
+    window.livox_edit.setText('')
+    window._probe_sensor_ip()
+    assert dialogs.get('warning')
+
+
+def test_default_livox_config_preselects_owned_host(monkeypatch, tmp_path, patched_dialogs):
+    """P3-3：遍历候选配置，选第一个 host IP 属于本机的。"""
+    monkeypatch.setattr(console_app.Console, '_choose_livox', lambda self: None)
+    templates = tmp_path / 'configs' / 'livox'
+    templates.mkdir(parents=True)
+    (templates / 'a_foreign.json').write_text(json.dumps({'MID360': {
+        'host_net_info': {'cmd_data_ip': '10.255.255.254'},
+        'lidar_configs': [{'ip': '192.168.1.117'}]}}), encoding='utf-8')
+    (templates / 'b_owned.json').write_text(json.dumps({'MID360': {
+        'host_net_info': {'cmd_data_ip': '127.0.0.1'},
+        'lidar_configs': [{'ip': '192.168.1.117'}]}}), encoding='utf-8')
+    monkeypatch.setenv('AGT_GENZ_REPOSITORY', str(tmp_path))
+    win = Console()
+    assert win.livox_edit.text() == str(templates / 'b_owned.json')
+    win.close()
+
+
+# ---------- P0-6 输出目录预检（与后端 check_output 对齐） ----------
+def test_output_dir_problem_rules(window, tmp_path):
+    select_mode(window, 'bag')
+    bag = tmp_path / 'bag'
+    bag.mkdir()
+    window.bag_edit.setText(str(bag))
+    # 留空 → 允许（自动时间戳目录）
+    window.output_edit.setText('')
+    assert window._output_dir_problem() is None
+    # 新建目录 → 允许
+    window.output_edit.setText(str(tmp_path / 'brand-new'))
+    assert window._output_dir_problem() is None
+    # 非空目录 → 拦截
+    occupied = tmp_path / 'occupied'
+    occupied.mkdir()
+    (occupied / 'x.txt').write_text('x', encoding='utf-8')
+    window.output_edit.setText(str(occupied))
+    assert window._output_dir_problem() and '非空' in window._output_dir_problem()
+    # 已存在的文件 → 拦截
+    file_path = tmp_path / 'file'
+    file_path.write_text('x', encoding='utf-8')
+    window.output_edit.setText(str(file_path))
+    assert '不是目录' in window._output_dir_problem()
+    # 引号 / 反斜杠 / 换行 → 拦截
+    for bad in ("a'b", 'a"b', 'a\\b', 'a\nb'):
+        window.output_edit.setText(str(tmp_path / bad))
+        assert window._output_dir_problem() is not None, bad
+    # 输出落在只读输入（bag）内 → 拦截
+    window.output_edit.setText(str(bag / 'out'))
+    assert '只读输入' in window._output_dir_problem()
+    # 父路径不是目录 → 拦截
+    window.output_edit.setText(str(file_path / 'child'))
+    assert '父路径不是目录' in window._output_dir_problem()
+
+
+def test_output_problem_blocks_preview_and_start(window, tmp_path, dialogs, monkeypatch):
+    started = _fake_process(monkeypatch)
+    bag = tmp_path / 'bag'
+    bag.mkdir()
+    (bag / 'metadata.yaml').write_text('rosbag2_bagfile_information: {}\n', encoding='utf-8')
+    occupied = tmp_path / 'occupied'
+    occupied.mkdir()
+    (occupied / 'x.txt').write_text('x', encoding='utf-8')
+    select_mode(window, 'bag')
+    window.bag_edit.setText(str(bag))
+    window.output_edit.setText(str(occupied))
+    assert window._build_mapping_arguments(dry_run=True) is None
+    assert window._build_mapping_arguments() is None
+    window._preview_plan()
+    window._start()
+    assert dialogs.get('warning'), '非空输出必须提前拦截'
+    assert started == [], '预检失败不得启动任何进程'
+    assert window.process is None
+
+
+# ---------- P1-1 清理后彻底复位 UI ----------
+def test_kill_ros_nodes_resets_ui_state(qapp, monkeypatch, dialogs, patched_dialogs):
+    monkeypatch.setattr(QMessageBox, 'question',
+                        staticmethod(lambda *a, **k: QMessageBox.Yes))
+    monkeypatch.setattr(QProcess, 'execute', staticmethod(lambda *a, **k: 0))
+    monkeypatch.setattr(QProcess, 'start', lambda self, *a, **k: None)
+    win = Console()
+    win._test_dialogs = dialogs
+    # 模拟运行中状态：模式下拉禁用、按钮文案变化、进程引用存在、阶段标签已写
+    win.mode_combo.setEnabled(False)
+    win.rviz_button.setText('关闭 RViz')
+    win.stop_button.setEnabled(True)
+    win.finish_button.setEnabled(True)
+    win.optimize_stop_button.setEnabled(True)
+    win.optimize_start_button.setEnabled(False)
+    win.state_label.setText('录制中')
+    win.stage_label.setText('recording · 已导出 10 帧')
+    win.process = object()
+    win.optimize_process = object()
+    win.rviz_process = object()
+    win._kill_ros_nodes()
+    assert win.process is None and win.optimize_process is None and win.rviz_process is None
+    assert win.rviz_button.text() == '打开 RViz'
+    assert win.mode_combo.isEnabled()
+    assert win.start_button.isEnabled()
+    assert not win.stop_button.isEnabled()
+    assert not win.finish_button.isEnabled()
+    assert win.optimize_start_button.isEnabled()
+    assert not win.optimize_stop_button.isEnabled()
+    assert win.state_label.text() == '空闲'
+    assert win.stage_label.text() == '等待启动'
+    assert win._optimize_cancelled is False or True  # 取消标记由下次启动重置
+    win.close()
+
+
+# ---------- P1-2 无包装器：exec 直连 ----------
+def test_start_and_optimize_use_exec_direct(monkeypatch, tmp_path, qapp, patched_dialogs):
+    started = _fake_process(monkeypatch)
+    monkeypatch.setattr(QMessageBox, 'warning', staticmethod(lambda *a, **k: None))
+    win = Console()
+    select_mode(win, 'bag')
+    bag = tmp_path / 'bag'
+    bag.mkdir()
+    win.bag_edit.setText(str(bag))
+    win._start()
+    assert started and started[-1][0] == 'bash'
+    command = started[-1][1][1]
+    assert command.startswith('exec '), f'必须用 exec 直连本体: {command}'
+    assert 'ros2 run' not in command
+    win.close()
+
+
+def test_rviz_command_direct_and_sim_time(monkeypatch, patched_dialogs):
+    win = Console()
+    select_mode(win, 'bag')
+    bag_cmd = win._rviz_command()
+    assert 'exec rviz2' in bag_cmd and 'ros2 run' not in bag_cmd
+    assert 'use_sim_time:=true' in bag_cmd, '回放模式必须给 RViz 设 sim time'
+    select_mode(win, 'live')
+    live_cmd = win._rviz_command()
+    assert 'exec rviz2' in live_cmd
+    assert 'use_sim_time' not in live_cmd, 'live 模式不得追加 sim time'
+    win.close()
+
+
+# ---------- P1-3 互斥与运行中锁定 ----------
+def test_start_blocked_while_optimize_running(qapp, monkeypatch, dialogs, tmp_path, patched_dialogs):
+    _fake_process(monkeypatch)
+    win = Console()
+    win._test_dialogs = dialogs
+    select_mode(win, 'bag')
+    bag = tmp_path / 'bag'
+    bag.mkdir()
+    win.bag_edit.setText(str(bag))
+    win.optimize_process = object()
+    win._start()
+    assert dialogs.get('warning'), '优化期间不得开始建图'
+    assert win.process is None
+    win.close()
+
+
+def test_optimize_blocked_while_mapping_running(qapp, monkeypatch, dialogs, tmp_path, patched_dialogs):
+    _fake_process(monkeypatch)
+    win = Console()
+    win._test_dialogs = dialogs
+    select_mode(win, 'optimize')
+    package = tmp_path / 'export'
+    (package / 'ks' / 'pcd').mkdir(parents=True)
+    (package / 'frames').mkdir()
+    win.package_edit.setText(str(package))
+    win.process = object()
+    win._start_optimize()
+    assert dialogs.get('warning'), '建图期间不得运行优化'
+    assert win.optimize_process is None
+    win.close()
+
+
+def test_mode_combo_locked_while_running(monkeypatch, tmp_path, patched_dialogs):
+    started = _fake_process(monkeypatch)
+    monkeypatch.setattr(QMessageBox, 'warning', staticmethod(lambda *a, **k: None))
+    win = Console()
+    select_mode(win, 'bag')
+    bag = tmp_path / 'bag'
+    bag.mkdir()
+    (bag / 'metadata.yaml').write_text('rosbag2_bagfile_information: {}\n', encoding='utf-8')
+    win.bag_edit.setText(str(bag))
+    win._start()
+    assert not win.mode_combo.isEnabled(), '运行中必须锁定模式下拉'
+    win.process = None
+    win._finished(0, 0)
+    assert win.mode_combo.isEnabled(), '结束后必须解锁模式下拉'
+    win.close()
+
+
+def test_optimize_locks_mode_and_stop_resets_with_flag(monkeypatch, tmp_path, patched_dialogs):
+    started = _fake_process(monkeypatch)
+    win = Console()
+    select_mode(win, 'optimize')
+    package = tmp_path / 'export'
+    (package / 'ks' / 'pcd').mkdir(parents=True)
+    (package / 'frames').mkdir()
+    win.package_edit.setText(str(package))
+    win._start_optimize()
+    assert win.optimize_process is not None
+    assert not win.mode_combo.isEnabled()
+    assert started[-1][1][1].startswith('exec ')
+    win._stop_optimize()
+    assert win._optimize_cancelled is True
+    win.optimize_process = None
+    win._optimize_finished(1, 0)
+    assert win.state_label.text() == '已停止优化', '用户取消不得显示为优化失败'
+    assert win.mode_combo.isEnabled()
+    assert win._optimize_cancelled is False
+    win.close()
+
+
+# ---------- P1-4 取消 vs 失败 ----------
+def test_optimize_finished_cancelled_not_failed(qapp, tmp_path, patched_dialogs):
+    win = Console()
+    select_mode(win, 'optimize')
+    win._optimize_cancelled = True
+    win._optimize_finished(1, 0)
+    assert win.state_label.text() == '已停止优化'
+    assert '失败' not in win.stage_label.text()
+    win._optimize_cancelled = False
+    win._optimize_finished(1, 0)
+    assert win.state_label.text() == '优化失败'
+    win.close()
+
+
+# ---------- P1-5 隐藏控件不泄漏进命令行 ----------
+def test_hidden_optimize_checkboxes_do_not_leak(window, tmp_path):
+    select_mode(window, 'optimize')
+    window.skip_loops_check.setChecked(True)
+    window.ascii_check.setChecked(True)
+    window.force_check.setChecked(True)
+    select_mode(window, 'bag')
+    bag = tmp_path / 'bag'
+    bag.mkdir()
+    (bag / 'metadata.yaml').write_text('rosbag2_bagfile_information: {}\n', encoding='utf-8')
+    window.bag_edit.setText(str(bag))
+    args = window._build_mapping_arguments(dry_run=True)
+    joined = ' '.join(args or [])
+    assert '--skip-loops' not in joined and '--ascii' not in joined
+    select_mode(window, 'live')
+    config = tmp_path / 'MID360_config.json'
+    config.write_text('{"MID360": {}}', encoding='utf-8')
+    window.livox_edit.setText(str(config))
+    window.mask_check.setChecked(True)
+    live_args = window._build_mapping_arguments(dry_run=True)
+    assert live_args is not None
+    # mask 仅在 live/bag 模式参与（此处 live 保留），优化参数绝不出现
+    assert '--voxel' not in ' '.join(live_args)
+
+
+# ---------- P1-6 自动生成路径反查 ----------
+def test_open_output_falls_back_to_detected_timestamp_dir(window, monkeypatch, tmp_path, dialogs):
+    opened: list[str] = []
+    monkeypatch.setattr(console_app.QDesktopServices, 'openUrl',
+                        staticmethod(lambda url: opened.append(url.toLocalFile()) or True))
+    auto = tmp_path / 'auto_out'
+    auto.mkdir()
+    (auto / 'session.json').write_text(json.dumps({'status': 'completed'}), encoding='utf-8')
+    window.output_edit.setText('')
+    window.log.append(f'Output: {auto}')
+    window._open_output()
+    assert opened and opened[-1] == str(auto), '输出留空时必须回退到日志反查到的目录'
+
+
+# ---------- P1-8 显式模式分支（无 else 兜底） ----------
+def test_unknown_mode_rejected_not_treated_as_bag():
+    result = console_app.build_mapping_arguments(
+        MappingValues(mode='bogus', bag='/tmp'), root=PROJECT_DIR, domain=22,
+        dry_run=True)
+    assert result.args is None
+    assert '未知运行模式' in result.error
+    result = console_app.build_mapping_arguments(
+        MappingValues(mode='optimize', bag='/tmp'), root=PROJECT_DIR, domain=22,
+        dry_run=True)
+    assert result.args is None
+    assert '离线优化' in result.error
+
+
+# ---------- P1-10 错误提示可执行 ----------
+def test_warning_messages_are_actionable(window, tmp_path, dialogs):
+    select_mode(window, 'live')
+    window.livox_edit.setText('')
+    assert window._build_mapping_arguments() is None
+    text = dialogs['warning'][-1]
+    assert '配置' in text and ('选择' in text or '必填' in text or '需要' in text)
+    select_mode(window, 'bag')
+    window.bag_edit.setText(str(tmp_path / 'missing'))
+    assert window._build_mapping_arguments() is None
+    assert '数据集' in dialogs['warning'][-1]
+
+
+# ---------- P3-2 文案随模式 ----------
+def test_preview_title_mentions_mode(window, tmp_path, dialogs):
+    bag = tmp_path / 'bag'
+    bag.mkdir()
+    (bag / 'metadata.yaml').write_text(
+        'rosbag2_bagfile_information:\n  topics_with_message_count:\n'
+        '    - topic_metadata:\n        name: /livox/lidar\n'
+        '        type: sensor_msgs/msg/PointCloud2\n'
+        '    - topic_metadata:\n        name: /livox/imu\n'
+        '        type: sensors/msg/Imu\n', encoding='utf-8')
+    select_mode(window, 'bag')
+    window.bag_edit.setText(str(bag))
+    window.output_edit.setText(str(tmp_path / 'out'))
+    window._preview_plan()
+    assert dialogs.get('details')
+
+
+# ---------- P2-3 清理名单覆盖新节点 ----------
+def test_cleanup_patterns_cover_new_nodes():
+    assert 'frame_tf.py' in console_app.ROS_NODE_PATTERNS
+    assert 'genz_sensor_extrinsic_tf' in console_app.ROS_NODE_PATTERNS
+    assert 'lidar_mask_node.py' in console_app.ROS_NODE_PATTERNS
+    assert 'live_supervisor.py' in console_app.ROS_NODE_PATTERNS

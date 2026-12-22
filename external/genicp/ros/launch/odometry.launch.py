@@ -11,6 +11,7 @@ from launch.actions import DeclareLaunchArgument, OpaqueFunction, SetEnvironment
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -40,6 +41,8 @@ def generate_launch_description():
                               description="Override YAML LiDAR topic; empty keeps YAML"),
         DeclareLaunchArgument("imu_topic", default_value="",
                               description="Override YAML IMU topic; empty keeps YAML"),
+        DeclareLaunchArgument("use_sim_time", default_value="false",
+                              description="Use /clock from rosbag playback (bag mode)"),
     ]
 
     genz_lio = Node(
@@ -55,6 +58,8 @@ def generate_launch_description():
                 "config_path": PathJoinSubstitution([share, "config", LaunchConfiguration("config")]),
                 "lidar_topic": LaunchConfiguration("lidar_topic"),
                 "imu_topic": LaunchConfiguration("imu_topic"),
+                "use_sim_time": ParameterValue(
+                    LaunchConfiguration("use_sim_time"), value_type=bool),
             }
         ],
     )
@@ -64,6 +69,8 @@ def generate_launch_description():
         executable="rviz2",
         name="rviz2",
         condition=IfCondition(LaunchConfiguration("rviz")),
+        parameters=[{"use_sim_time": ParameterValue(
+            LaunchConfiguration("use_sim_time"), value_type=bool)}],
         arguments=["-d", PathJoinSubstitution([share, "rviz", "genz_lio_ros2.rviz"])],
     )
 

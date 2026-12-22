@@ -150,10 +150,20 @@ class TestPreflightFailures:
         bad.write_text(json.dumps({'MID360': {
             'host_net_info': {'cmd_data_ip': '10.255.255.254'},
             'lidar_configs': [{'ip': '192.168.1.117'}]}}), encoding='utf-8')
-        result = run_cli('--live', '--out', str(tmp_path / 'o'), '--livox-config',
-                         str(bad), '--setup', str(SETUP), '--dry-run')
-        assert result.returncode == 2
-        assert '不在本机' in result.stderr
+        # P0-5：dry-run 保持纯静态（不依赖本机网卡）——返回计划 JSON，退出码 0。
+        dry = run_cli('--live', '--out', str(tmp_path / 'o'), '--livox-config',
+                      str(bad), '--setup', str(SETUP), '--dry-run')
+        assert dry.returncode == 0, dry.stderr
+        assert json.loads(dry.stdout)['network_hint']['host_ip'] == '10.255.255.254'
+        assert not (tmp_path / 'o').exists(), 'dry-run 不得创建输出目录'
+        # 真正启动（非 dry-run）时在创建任何目录/进程之前拒绝：退出码 2 + 可操作提示。
+        out = tmp_path / 'would-be-created'
+        run = run_cli('--live', '--out', str(out), '--livox-config',
+                      str(bad), '--setup', str(SETUP))
+        assert run.returncode == 2
+        assert '不属于本机' in run.stderr
+        assert 'ip addr add' in run.stderr
+        assert not out.exists(), 'host IP 校验失败不得创建输出目录'
 
     def test_live_bad_publish_freq_rejected(self, livox_config, tmp_path):
         result = run_cli('--live', '--out', str(tmp_path / 'o'), '--livox-config',
