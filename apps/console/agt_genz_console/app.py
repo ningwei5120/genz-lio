@@ -136,6 +136,7 @@ class MappingValues:
     rate: float = 1.0
     livox_config: str = ''
     robot: str = 'mid360_pcl'
+    bag_robot: str = 'auto'  # bag 模式：auto=按消息类型自动识别；也可显式指定
     publish_freq: float = 10.0
     frame_id: str = 'livox_frame'
     duration: float = 0.0
@@ -196,6 +197,8 @@ def build_mapping_arguments(values: MappingValues, *, root: Path, domain: int,
         if values.output.strip():
             args += ['--out', values.output.strip()]
         args += ['--rate', _g(values.rate)]
+        if values.bag_robot and values.bag_robot != 'auto':
+            args += ['--robot', values.bag_robot]
     elif values.mode == 'optimize':
         return BuildResult(None, '离线优化不是建图模式；请切到「离线优化」并运行优化。')
     else:
@@ -488,6 +491,21 @@ class Console(QMainWindow):
         row2.addWidget(self.rate_spin)
         row2.addStretch(1)
         layout.addLayout(row2)
+        row3 = QHBoxLayout()
+        row3.addWidget(QLabel('点云消息类型'))
+        self.bag_robot_combo = QComboBox()
+        self.bag_robot_combo.addItem('自动识别（按 bag 消息类型）', 'auto')
+        self.bag_robot_combo.addItem('mid360_pcl（sensor_msgs/PointCloud2）', 'mid360_pcl')
+        self.bag_robot_combo.addItem('mid360_custom（livox CustomMsg）', 'mid360_custom')
+        self.bag_robot_combo.currentIndexChanged.connect(self._update_status_bar)
+        row3.addWidget(self.bag_robot_combo, 1)
+        layout.addLayout(row3)
+        hint = QLabel('自动识别会读取 metadata.yaml：PointCloud2 → mid360_pcl（mid360_pcl.yaml），'
+                      'CustomMsg → mid360_custom（mid360.yaml，lidar_type: livox）。'
+                      '选错类型会导致 0 帧、RViz 空白（节点与 bag 消息类型不匹配）。')
+        hint.setObjectName('subtitle')
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         return self.bag_group
 
     def _mask_group(self) -> QWidget:
@@ -675,6 +693,7 @@ class Console(QMainWindow):
             rate=self.rate_spin.value(),
             livox_config=self.livox_edit.text(),
             robot=self.robot_combo.currentData(),
+            bag_robot=self.bag_robot_combo.currentData(),
             publish_freq=self.freq_combo.currentData(),
             frame_id=self.frame_edit.text(),
             duration=self.duration_spin.value(),

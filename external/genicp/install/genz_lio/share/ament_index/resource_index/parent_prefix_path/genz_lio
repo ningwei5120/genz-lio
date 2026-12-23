@@ -1,1 +1,1 @@
-/home/hong/aurora_ws/install/robot_core:/home/hong/aurora_ws/install/aurora_bringup:/home/hong/aurora_ws/install/slamware_ros_sdk:/home/hong/aurora_ws/install/robot_tasks:/home/hong/aurora_ws/install/robot_interfaces:/home/hong/aicode/FW-mid-ros2/install/yhs_can_control:/home/hong/aicode/FW-mid-ros2/install/yhs_can_interfaces:/home/hong/aicode/tk_mid_panel/install/tk_mid_panel:/opt/ros/humble
+/home/hong/aicode/agt_genz/external/livox_ros_driver2/install/mid360_bringup:/home/hong/aicode/agt_genz/external/livox_ros_driver2/install/livox_ros_driver2:/opt/ros/humble

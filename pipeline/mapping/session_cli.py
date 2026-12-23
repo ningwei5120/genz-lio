@@ -95,8 +95,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--lidar-topic', default=None, help='点云话题（缺省: bag 自动检测 / live /livox/lidar）')
     p.add_argument('--imu-topic', default=None, help='IMU 话题（缺省: bag 自动检测 / live /livox/imu）')
     p.add_argument('--livox-config', default=None, help='Livox MID360_config.json（在线模式必填）')
-    p.add_argument('--robot', default='mid360_pcl', choices=sorted(ROBOT_CONFIGS),
-                   help='设备/消息格式标签：mid360_pcl（PointCloud2 基线）| mid360_custom（CustomMsg）')
+    p.add_argument('--robot', default=None, choices=sorted(ROBOT_CONFIGS),
+                   help='设备/消息格式标签：mid360_pcl（PointCloud2 基线）| mid360_custom（CustomMsg）。'
+                        '缺省：live 用 mid360_pcl；bag 按 metadata 中的点云消息类型自动识别')
     p.add_argument('--publish-freq', type=float, default=10.0, help='驱动点云发布频率 5/10/20/50')
     p.add_argument('--frame-id', default='livox_frame', help='驱动发布的 frame_id')
     p.add_argument('--duration', type=float, default=0.0,
@@ -399,15 +400,42 @@ def build_plan(args) -> dict:
     if output_inside_input(output, bag_dir):
         raise PreflightError(f'输出目录不能位于只读输入（数据集）内: {output}（输入 {bag_dir}）')
 
-    device = args.robot
-    config = (ROOT / 'configs' / ROBOT_CONFIGS[device]) if device in ROBOT_CONFIGS \
-        else (ROOT / 'configs' / ROBOT_CONFIGS['mid360_pcl'])
+    # 设备/消息格式：live 默认 PointCloud2 基线；bag 按 metadata 的点云类型自动识别，
+    # 否则 CustomMsg 数据集会订阅错类型 → 0 帧 → TF/点云都没有（RViz 空白）。
+    bag_lidar_type = bag_types.get(lidar_topic, '') if bag_dir is not None else ''
+    is_custom_msg = 'CustomMsg' in bag_lidar_type
+    if args.robot is not None:
+        device = args.robot
+        expected = 'mid360_custom' if is_custom_msg else 'mid360_pcl'
+        if (not args.live or args.sensor_sim_bag) and bag_lidar_type and device != expected:
+            raise PreflightError(
+                f'bag 点云类型为 {bag_lidar_type}，与显式指定的 --robot {device} 不匹配；'
+                f'请改用 --robot {expected}，或省略 --robot 让程序按 metadata 自动识别')
+    elif args.live:
+        device = 'mid360_pcl'
+    else:
+        device = 'mid360_custom' if is_custom_msg else 'mid360_pcl'
+        if is_custom_msg:
+            warnings.append(f'bag 点云类型为 {bag_lidar_type}，已自动使用 mid360_custom 配置'
+                            '（configs/mid360.yaml，lidar_type: livox）')
+    if device not in ROBOT_CONFIGS:
+        raise PreflightError(f'未知设备/消息格式: {device!r}（可选 {sorted(ROBOT_CONFIGS)}）')
+    config = ROOT / 'configs' / ROBOT_CONFIGS[device]
     if not config.is_file():
         raise PreflightError(f'GenZ 配置不存在: {config}')
 
     live_info = None
     sensor_source = 'rosbag_replay' if not args.live else 'livox_ros_driver2'
     sensor_setup = None
+    if not args.live and is_custom_msg:
+        # CustomMsg 回放需要 livox_ros_driver2 的消息类型支持（ros2 bag play 反序列化）。
+        candidate = _sensor_setup(args)
+        if candidate is not None and candidate.is_file():
+            sensor_setup = candidate
+        else:
+            warnings.append('bag 使用 CustomMsg，但未找到 livox_ros_driver2 overlay'
+                            '（external/livox_ros_driver2/install/setup.bash）；'
+                            '回放可能因缺少消息类型而失败。')
     if args.live:
         if args.sensor_sim_bag:
             sim_bag = _resolve(args.sensor_sim_bag)
@@ -437,7 +465,7 @@ def build_plan(args) -> dict:
                 raise PreflightError(f'发布频率只支持 5/10/20/50 Hz: {args.publish_freq}')
             if not str(args.frame_id).strip():
                 raise PreflightError('frame_id 不能为空')
-        if args.robot == 'mid360_custom' and mask is not None:
+        if device == 'mid360_custom' and mask is not None:
             raise PreflightError('雷达屏蔽仅支持 PointCloud2（mid360_pcl）；CustomMsg 下不可用')
 
     if not args.live and mask is not None:
@@ -533,6 +561,7 @@ def build_plan(args) -> dict:
         if mask is not None else None,
         'config': str(config),
         'device': device,
+        'lidar_type': bag_lidar_type or None,
         'sensor_source': sensor_source,
         'setup': str(setup),
         'sensor_setup': str(sensor_setup) if sensor_setup else None,

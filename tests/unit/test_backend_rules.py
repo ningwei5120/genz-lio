@@ -278,3 +278,118 @@ class TestConfigTemplatesAndExitCodes:
             assert '不影响' in text
         assert '退出码' in session_cli.describe_exit_code('genz', 11)
         assert session_cli.describe_exit_code('genz', 11).count('已知') == 0
+
+
+CUSTOM_BAG_METADATA = """\
+rosbag2_bagfile_information:
+  version: 5
+  storage_identifier: sqlite3
+  duration:
+    nanoseconds: 204488700620
+  topics_with_message_count:
+    - topic_metadata:
+        name: /livox/lidar
+        type: livox_ros_driver2/msg/CustomMsg
+      message_count: 10225
+    - topic_metadata:
+        name: /livox/imu
+        type: sensor_msgs/msg/Imu
+      message_count: 40897
+"""
+
+
+def _plan_for_bag(bag_root: Path, out: Path, *extra: str):
+    parser = session_cli.build_parser()
+    argv = session_cli._normalize_argv(
+        [str(bag_root), '--out', str(out), '--setup', str(SETUP), '--dry-run', *extra])
+    return session_cli.build_plan(parser.parse_args(argv))
+
+
+class TestBagMessageTypeAutoDetect:
+    """bag 模式按 metadata 中的点云消息类型自动选择 GenZ 配置。"""
+
+    def test_custom_msg_bag_selects_mid360_custom_config(self, tmp_path):
+        bag = tmp_path / 'custom_bag'
+        bag.mkdir()
+        (bag / 'metadata.yaml').write_text(CUSTOM_BAG_METADATA, encoding='utf-8')
+        plan = _plan_for_bag(bag, tmp_path / 'o')
+        assert plan['device'] == 'mid360_custom'
+        assert plan['config'].endswith('configs/mid360.yaml')
+        assert plan['lidar_type'] == 'livox_ros_driver2/msg/CustomMsg'
+        assert plan['lidar_topic'] == '/livox/lidar'
+        assert plan['imu_topic'] == '/livox/imu'
+        # CustomMsg 回放需要 livox_ros_driver2 消息类型支持
+        setup = PROJECT_DIR / 'external' / 'livox_ros_driver2' / 'install' / 'setup.bash'
+        if setup.is_file():
+            assert plan['sensor_setup'] and plan['sensor_setup'].endswith('livox_ros_driver2/install/setup.bash')
+        assert any('CustomMsg' in w and 'mid360_custom' in w for w in plan['warnings'])
+
+    def test_pointcloud2_bag_keeps_mid360_pcl_config(self, tmp_path):
+        bag = tmp_path / 'pcl_bag'
+        bag.mkdir()
+        (bag / 'metadata.yaml').write_text(
+            'rosbag2_bagfile_information:\n'
+            '  topics_with_message_count:\n'
+            '    - topic_metadata:\n'
+            '        name: /livox/lidar\n'
+            '        type: sensor_msgs/msg/PointCloud2\n'
+            '    - topic_metadata:\n'
+            '        name: /livox/imu\n'
+            '        type: sensor_msgs/msg/Imu\n', encoding='utf-8')
+        plan = _plan_for_bag(bag, tmp_path / 'o')
+        assert plan['device'] == 'mid360_pcl'
+        assert plan['config'].endswith('configs/mid360_pcl.yaml')
+        assert plan['lidar_type'] == 'sensor_msgs/msg/PointCloud2'
+        assert not any('CustomMsg' in w for w in plan['warnings'])
+
+    def test_explicit_mismatched_robot_rejected(self, tmp_path, capsys):
+        bag = tmp_path / 'custom_bag'
+        bag.mkdir()
+        (bag / 'metadata.yaml').write_text(CUSTOM_BAG_METADATA, encoding='utf-8')
+        rc = session_cli.main([str(bag), '--out', str(tmp_path / 'o'),
+                               '--setup', str(SETUP), '--robot', 'mid360_pcl',
+                               '--dry-run'])
+        assert rc == 2
+        err = capsys.readouterr().err
+        assert '不匹配' in err and 'mid360_custom' in err
+        assert not (tmp_path / 'o').exists()
+
+    def test_explicit_custom_robot_on_pcl_bag_rejected(self, tmp_path, capsys):
+        bag = tmp_path / 'pcl_bag'
+        bag.mkdir()
+        (bag / 'metadata.yaml').write_text(
+            'rosbag2_bagfile_information:\n'
+            '  topics_with_message_count:\n'
+            '    - topic_metadata:\n'
+            '        name: /livox/lidar\n'
+            '        type: sensor_msgs/msg/PointCloud2\n'
+            '    - topic_metadata:\n'
+            '        name: /livox/imu\n'
+            '        type: sensor_msgs/msg/Imu\n', encoding='utf-8')
+        rc = session_cli.main([str(bag), '--out', str(tmp_path / 'o'),
+                               '--setup', str(SETUP), '--robot', 'mid360_custom',
+                               '--dry-run'])
+        assert rc == 2
+        assert 'mid360_pcl' in capsys.readouterr().err
+
+    def test_custom_msg_bag_with_mask_rejected(self, tmp_path, capsys):
+        bag = tmp_path / 'custom_bag'
+        bag.mkdir()
+        (bag / 'metadata.yaml').write_text(CUSTOM_BAG_METADATA, encoding='utf-8')
+        rc = session_cli.main([str(bag), '--out', str(tmp_path / 'o'),
+                               '--setup', str(SETUP), '--lidar-mask',
+                               '-40,40,-20,20,0,3', '--dry-run'])
+        assert rc == 2
+        assert '屏蔽仅支持 PointCloud2' in capsys.readouterr().err
+
+    def test_live_defaults_to_mid360_pcl(self, tmp_path):
+        config = tmp_path / 'MID360_config.json'
+        config.write_text(json.dumps({'MID360': {
+            'host_net_info': {'cmd_data_ip': '127.0.0.1'},
+            'lidar_configs': [{'ip': '192.168.1.117'}]}}), encoding='utf-8')
+        parser = session_cli.build_parser()
+        args = parser.parse_args(['--live', '--out', str(tmp_path / 'o'),
+                                  '--livox-config', str(config), '--setup',
+                                  str(SETUP), '--dry-run'])
+        plan = session_cli.build_plan(args)
+        assert plan['device'] == 'mid360_pcl'

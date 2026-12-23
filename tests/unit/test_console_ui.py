@@ -735,3 +735,24 @@ def test_cleanup_patterns_cover_new_nodes():
     assert 'genz_sensor_extrinsic_tf' in console_app.ROS_NODE_PATTERNS
     assert 'lidar_mask_node.py' in console_app.ROS_NODE_PATTERNS
     assert 'live_supervisor.py' in console_app.ROS_NODE_PATTERNS
+
+
+# ---------- 数据集点云消息类型选择（CustomMsg 支持） ----------
+def test_bag_robot_combo_defaults_auto_and_passes_explicit_robot(window, tmp_path):
+    assert window.bag_robot_combo.findData('auto') >= 0
+    bag = tmp_path / 'bag'
+    bag.mkdir()
+    (bag / 'metadata.yaml').write_text('rosbag2_bagfile_information: {}\n', encoding='utf-8')
+    select_mode(window, 'bag')
+    window.bag_edit.setText(str(bag))
+    assert window.bag_robot_combo.currentData() == 'auto'
+    auto_args = window._build_mapping_arguments(dry_run=True)
+    assert auto_args is not None
+    assert '--robot' not in auto_args, '自动模式不应把固定 --robot 传给后端'
+    idx = window.bag_robot_combo.findData('mid360_custom')
+    assert idx >= 0
+    window.bag_robot_combo.setCurrentIndex(idx)
+    custom_args = window._build_mapping_arguments(dry_run=True)
+    assert custom_args is not None
+    assert '--robot' in custom_args
+    assert custom_args[custom_args.index('--robot') + 1] == 'mid360_custom'
