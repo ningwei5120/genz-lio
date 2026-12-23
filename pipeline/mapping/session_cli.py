@@ -112,6 +112,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--startup-timeout', type=float, default=45.0, help='就绪超时秒（默认 45）')
     p.add_argument('--cores', default=None, help='taskset CPU 列表（缺省交给 run_genz.sh 的 0-5）')
     p.add_argument('--nice', type=int, default=None, help='nice 值（缺省交给 run_genz.sh 的 10）')
+    p.add_argument('--read-ahead', type=int, default=200, metavar='N',
+                   help='bag 回放 read-ahead 队列（默认 200；大消息数据集可加大以减少 '
+                        '"Message queue starved"）')
+    p.add_argument('--bag-qos', default='best_effort', choices=['best_effort', 'reliable'],
+                   help='bag 回放订阅 QoS（默认 best_effort：允许丢旧帧，避免可靠队列无限积压'
+                        '导致内存暴涨/回放停滞；reliable=与在线一致）')
+    p.add_argument('--bag-qos-depth', type=int, default=10, metavar='N',
+                   help='bag 回放订阅队列深度（默认 10）')
+    p.add_argument('--progress-timeout', type=float, default=60.0, metavar='S',
+                   help='回放阶段无新导出帧超时秒数（0=关闭，默认 60）')
     rviz = p.add_mutually_exclusive_group()
     rviz.add_argument('--rviz', dest='rviz', action='store_true', help='建图时打开 RViz')
     rviz.add_argument('--no-rviz', dest='rviz', action='store_false', help='不打开 RViz')
@@ -124,6 +134,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--lidar-mask', default='', help='LIO 输入屏蔽 a,b,c,d,e,f（度/米）')
     p.add_argument('--sensor-sim-bag', default=None, metavar='BAG',
                    help='（联调用，无实机时）以回放代替传感器驱动，session.json 标记 simulated_replay')
+    merged = p.add_mutually_exclusive_group()
+    merged.add_argument('--map', dest='map_enabled', action='store_true',
+                        help='收尾时聚合全帧为 <输出>/map.pcd（默认开启）')
+    merged.add_argument('--no-map', dest='map_enabled', action='store_false',
+                        help='不生成总量点云 map.pcd')
+    p.set_defaults(map_enabled=True)
+    p.add_argument('--map-voxel', type=float, default=0.0, metavar='M',
+                   help='map.pcd 体素降采样边长（米，0=全量，默认 0）')
     p.add_argument('--dry-run', action='store_true', help='只打印 JSON 计划：不启动节点、不写文件')
     return p
 
@@ -486,6 +504,8 @@ def build_plan(args) -> dict:
     genz_cmd += ['--bag', str(bag_dir)] if not args.live else ['--no-play']
     if not args.live:
         genz_cmd += ['--rate', _gfmt(rate)]
+        if args.read_ahead > 0:
+            genz_cmd += ['--read-ahead', str(args.read_ahead)]
         if args.duration > 0:
             genz_cmd += ['--duration', _gfmt(args.duration)]
         if mask is not None:
@@ -506,11 +526,19 @@ def build_plan(args) -> dict:
         if bag_dir is not None:
             duration = bag_duration_seconds(bag_dir)
             if duration:
-                watchdog = max(300.0, duration / rate + 300.0)
+                # 50 Hz 级高帧率 bag 在慢机器上回放会远慢于数据时长；
+                # 以时长 1.5 倍 + 3 min 为上限，避免永远不回落到“看起来死机”。
+                watchdog = max(300.0, duration / rate * 1.5 + 180.0)
         if args.duration > 0:
-            watchdog = max(300.0, args.duration / rate + 300.0)
+            watchdog = max(300.0, args.duration / rate * 1.5 + 180.0)
     else:
         watchdog = None
+
+    # bag 回放：生成运行时配置副本，覆盖订阅 QoS，避免可靠 KEEP_LAST 1000
+    # 在高帧率 bag 前无限积压（内存暴涨、player 被背压拖到停滞）。
+    runtime_config = None
+    if not args.live and args.bag_qos != 'reliable':
+        runtime_config = str(output / RUN_LOGS_DIR / 'genz_replay.yaml')
 
     # 静态外参 TF（body → 驱动发布的 frame_id）：rviz 显示原始 LiDAR 帧需要。
     frame_id = str(args.frame_id).strip() or 'livox_frame'
@@ -569,7 +597,11 @@ def build_plan(args) -> dict:
         'environment': env,
         'use_sim_time': use_sim_time,
         'frame_id': frame_id,
+        'map_file': str(output / 'map.pcd'),
+        'runtime_config': runtime_config,
         'options': {
+            'map_enabled': bool(args.map_enabled),
+            'map_voxel': args.map_voxel,
             'rate': rate if not args.live else 1.0,
             'duration_seconds': args.duration,
             'sensor_stall_seconds': args.sensor_stall_seconds,
@@ -580,6 +612,10 @@ def build_plan(args) -> dict:
             'use_sim_time': use_sim_time,
             'extrinsic_tf': extrinsic_tf is not None,
             'resolved_topics': {'lidar': lidar_topic, 'imu': imu_topic},
+            'read_ahead': args.read_ahead if not args.live else None,
+            'bag_qos': args.bag_qos if not args.live else None,
+            'bag_qos_depth': args.bag_qos_depth if not args.live else None,
+            'progress_timeout': args.progress_timeout if not args.live else None,
         },
         'processes': processes,
         'command': genz_cmd,
@@ -808,6 +844,8 @@ def run_session(args, plan) -> int:
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
+    if hasattr(signal, 'SIGHUP'):
+        signal.signal(signal.SIGHUP, _on_signal)
 
     output.mkdir(parents=True, exist_ok=True)
     (output / LOGS_DIR).mkdir(exist_ok=True)
@@ -817,6 +855,7 @@ def run_session(args, plan) -> int:
         'status': 'preparing',
         'created_at': _iso(),
         'updated_at': _iso(),
+        'pid': os.getpid(),
         'mode': plan['mode'],
         'bag_path': plan['bag'],
         'lidar_topic': plan['lidar_topic'],
@@ -909,9 +948,55 @@ def _forward_genz(line: str):
     return line.rstrip('\n')
 
 
+def prepare_bag_runtime_config(plan: dict, output: Path) -> list[str]:
+    """生成 bag 回放专用 GenZ 配置副本（覆盖订阅 QoS），返回替换好 --config 的命令。
+
+    高帧率 bag（如 50 Hz Livox CustomMsg）远快于 GenZ 处理速度；在线默认
+    reliable + KEEP_LAST 1000 会让订阅队列持续积压（每帧数百 KB → 数百 MB~GB），
+    还可能被 DDS 背压拖住 rosbag2 player（"Message queue starved"），最终内存/卡顿
+    甚至拖垮桌面。回放改为 best_effort + 小深度：允许丢旧帧、保留最新扫描，
+    内存有界且 player 不再被阻塞。
+    """
+    command = list(plan['command'])
+    runtime = plan.get('runtime_config')
+    if not runtime or plan['mode'] == 'live':
+        return command
+    source = Path(plan['config'])
+    if not source.is_file():
+        raise SessionFailed(f'GenZ 配置不存在: {source}')
+    try:
+        import yaml
+        document = yaml.safe_load(source.read_text(encoding='utf-8')) or {}
+    except Exception as exc:  # noqa: BLE001
+        raise SessionFailed(f'无法生成回放配置（读取 {source} 失败: {exc}）') from exc
+    if not isinstance(document, dict):
+        raise SessionFailed(f'无法生成回放配置（{source} 顶层不是映射）')
+    common = document.get('common')
+    if not isinstance(common, dict):
+        common = {}
+        document['common'] = common
+    options = plan.get('options') or {}
+    common['qos_reliability'] = options.get('bag_qos') or 'best_effort'
+    common['qos_depth'] = int(options.get('bag_qos_depth') or 10)
+    target = Path(runtime)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(yaml.safe_dump(document, sort_keys=False, allow_unicode=True),
+                      encoding='utf-8')
+    if '--config' in command:
+        index = command.index('--config')
+        command[index + 1] = str(target)
+    return command
+
+
 def _run_bag(args, plan, session, procs, env, stop_event, follow_stop, followers) -> int:
     output = Path(plan['output'])
     session.mark('preparing', '启动屏蔽节点与 GenZ-LIO')
+    try:
+        genz_command = prepare_bag_runtime_config(plan, output)
+    except SessionFailed:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise SessionFailed(f'生成回放运行时配置失败: {exc}') from exc
     if 'extrinsic_tf' in plan['processes']:
         procs['extrinsic_tf'] = Proc('extrinsic_tf', plan['processes']['extrinsic_tf'], env,
                                      output / LOGS_DIR / 'extrinsic_tf.log',
@@ -937,7 +1022,7 @@ def _run_bag(args, plan, session, procs, env, stop_event, follow_stop, followers
             listening.set()
         return _forward_genz(line)
 
-    procs['genz'] = Proc('genz', plan['command'], env, output / LOGS_DIR / 'genz.log',
+    procs['genz'] = Proc('genz', genz_command, env, output / LOGS_DIR / 'genz.log',
                          swallow_noise)
     followers.append(FileFollower(output / RUN_LOGS_DIR / 'genz.log', swallow_noise, follow_stop))
     followers[-1].start()
@@ -962,15 +1047,28 @@ def _run_bag(args, plan, session, procs, env, stop_event, follow_stop, followers
         stop_event.wait(0.25)
     session.mark('replaying', '回放中（首帧已导出）')
 
+    progress_timeout = float((plan.get('options') or {}).get('progress_timeout') or 0.0)
     last_touch = 0.0
+    last_progress = time.monotonic()
+    last_frames = _count_frames(output)
     while procs['genz'].poll() is None:
         _check_cancel(stop_event)
         now = time.monotonic()
         if plan['watchdog_seconds'] and now - replay_start > plan['watchdog_seconds']:
             procs['genz'].stop(signal.SIGTERM, grace=8)
             raise SessionFailed(f'回放超时（>{plan["watchdog_seconds"]:g} s），已终止')
+        frames_now = _count_frames(output)
+        if frames_now > last_frames:
+            last_frames = frames_now
+            last_progress = now
+        elif progress_timeout and now - last_progress > progress_timeout:
+            procs['genz'].stop(signal.SIGTERM, grace=8)
+            raise SessionFailed(
+                f'回放停滞：{progress_timeout:g} s 内没有新的导出帧（已 {frames_now} 帧）。'
+                '该 bag 的 LiDAR 帧率较高（如 50 Hz）时 GenZ 可能跟不上：请用 --rate 0.5 '
+                '降低回放速率、关闭 RViz，或保持默认 --bag-qos best_effort 避免队列积压')
         if now - last_touch > 4.0:
-            session.touch(f'回放中 · 已导出 {_count_frames(output)} 帧')
+            session.touch(f'回放中 · 已导出 {frames_now} 帧')
             last_touch = now
         stop_event.wait(0.5)
 
@@ -1112,10 +1210,33 @@ def _finalize(args, plan, session, env, stop_event, frames: int) -> int:
         point_count += export_contract.check_pcd(pcd)
     _check_cancel(stop_event)
 
+    map_stats = None
+    map_frame = 'world'
+    if args.map_enabled:
+        session.mark('aggregating', '聚合全帧点云 → map.pcd（camera_init 里程计系）')
+
+        def _map_progress(info: dict):
+            _check_cancel(stop_event)
+            message = (f'聚合 map.pcd · {info["done"]}/{info["total"]} 帧 · '
+                       f'{info["points"]} 点')
+            session.touch(message)
+            emit(f'[session] {message}')
+
+        import export_map
+        map_stats = export_map.build_map(output / 'frames', output / 'pose.jsonl',
+                                         output / 'map.pcd', voxel=args.map_voxel,
+                                         progress=_map_progress)
+        _check_cancel(stop_event)
+        point_count = map_stats['points']
+        map_frame = 'camera_init'
+        emit(f'[session] map={map_stats["map_file"]} points={map_stats["points"]}'
+             f' voxel={map_stats["voxel"]:g}')
+
     extra = dict(artifact_path=str(output), artifact_verified=True,
                  backend_id='genz_lio', reference_type='export_genz',
                  frame_count=len(frame_files), keyframe_count=stats['keyframes'],
-                 map_point_count=point_count, map_frame='world')
+                 map_point_count=point_count, map_frame=map_frame,
+                 map_file=str(output / 'map.pcd') if map_stats else None)
     if args.pgo:
         session.mark('optimizing', '离线优化（hba loops 必须 → PGO → BA → 重建 → 评估）')
         rc = _run_streaming(['bash', str(ROOT / 'scripts' / 'optimize_export.sh'), str(output)],

@@ -11,6 +11,7 @@ rosbag(MID360: /livox/lidar_pc2 + /livox/imu)
   │ scripts/map_bag.sh          （GENZ_EXPORT_DIR 导出，1× 回放，taskset 0-5）
   ▼
 <export>/frames/*.pcd + pose.jsonl + stamps.txt + frames_stamps.txt   （全帧）
+<export>/map.pcd                                                     （全帧聚合总量点云，camera_init 系）
   │ scripts/select_keyframes.sh （A4：0.5 s 时间阈值 = 每 5 帧取 1）
   ▼
 <export>/ks/{pcd/,pose.jsonl,stamps.txt}
@@ -85,6 +86,25 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest tests/unit/test_console_ui.py -p no:
 ```bash
 python3 -m pytest -p no:anyio -p no:cacheprovider tests/
 ```
+
+## 高帧率数据集回放（防长时间卡死）
+
+`data7/raw_bag` 这类 bag 的点云约 **50 Hz**（livox CustomMsg），GenZ 实际处理约 12–13 Hz。
+回放默认有下述保护，避免“看起来死机”（订阅队列无限积压、player 停滞、界面冻结）：
+
+- **回放订阅 QoS 覆盖**：bag 模式默认生成 `<输出>/.run_logs/genz_replay.yaml`，
+  `common.qos_reliability: best_effort`、`qos_depth: 10`（丢旧帧、保留最新扫描，内存有界）。
+  需要与在线一致时用 `--bag-qos reliable --bag-qos-depth 1000`。
+- **read-ahead 加大**：默认 `--read-ahead 200`，减少 `ros2 bag play` 的
+  `Message queue starved`。
+- **看门狗**：上限按 bag 实际时长（`时长/速率 × 1.5 + 180 s`）；
+  回放阶段若 `--progress-timeout`（默认 60 s）内没有新导出帧，直接失败并给出建议，
+  不会无限停在 `replaying`。
+- **界面僵尸状态**：`session.json` 记录会话 `pid`；控制台发现进程已退出会显示
+  “会话中断”并复位，不再永远显示“回放中”。
+
+仍嫌慢时可显式 `--rate 0.5` 降低回放速率，或关闭 RViz（RViz 冻结通常是 `/clock`
+随回放停滞所致）。收尾会在 `<输出>/map.pcd` 生成全帧聚合总量点云（camera_init 系）。
 
 ## 关键契约（规格第 5、9 节）
 

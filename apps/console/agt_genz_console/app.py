@@ -83,6 +83,18 @@ ROS_NODE_PATTERNS = (
 
 FINISH_SERVICE = '/mapping/session/finish'
 ROS_DOMAIN = int(os.environ.get('AGT_GENZ_ROS_DOMAIN', '22'))
+TERMINAL_SESSION_STATUSES = ('completed', 'failed', 'cancelled')
+
+
+def _pid_alive(pid: int) -> bool:
+    """会话进程是否仍存活（用于识别被强杀后残留的“回放中”僵尸状态）。"""
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return True
 
 
 def repository_root() -> Path:
@@ -289,6 +301,7 @@ class Console(QMainWindow):
         self._topic_proc: QProcess | None = None
         self._draft: QProcess | None = None
         self._optimize_cancelled = False
+        self._session_stale = False
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll_session)
@@ -404,8 +417,8 @@ class Console(QMainWindow):
         layout = QVBoxLayout(self.output_group)
         row = QHBoxLayout()
         self.output_edit = QLineEdit()
-        self.output_edit.setPlaceholderText('留空自动生成时间戳目录；导出布局（frames/ + ks/）'
-                                            '保存在该目录')
+        self.output_edit.setPlaceholderText('留空自动生成时间戳目录；导出布局'
+                                            '（frames/ + ks/ + map.pcd）保存在该目录')
         self.output_edit.textChanged.connect(self._update_status_bar)
         row.addWidget(self.output_edit, 1)
         browse = QPushButton('选择位置')
@@ -413,7 +426,7 @@ class Console(QMainWindow):
         row.addWidget(browse)
         layout.addLayout(row)
         self.output_hint = QLabel('把原始数据录制到 <输出目录>/raw_bag（可离线重放）；'
-                                  '导出布局（frames/ + ks/）位于 <输出目录>。')
+                                  '导出布局（frames/ + ks/ + map.pcd 总量点云）位于 <输出目录>。')
         self.output_hint.setObjectName('subtitle')
         self.output_hint.setWordWrap(True)
         layout.addWidget(self.output_hint)
@@ -1261,9 +1274,29 @@ class Console(QMainWindow):
             return
         status = record.get('status', '?')
         message = record.get('message', '')
+        pid = record.get('pid')
+        if status not in TERMINAL_SESSION_STATUSES and isinstance(pid, int) and pid > 0 \
+                and not _pid_alive(pid) and not self._session_stale:
+            self._session_stale = True
+            self.log.append(f'\n[control] 会话进程 {pid} 已退出，但状态仍是 {status}'
+                            '（可能被强制结束/窗口关闭）')
+            self.state_label.setText('会话中断')
+            self._stage(f'会话进程已退出（最近状态 {status}）· 可重新开始建图')
+            self.statusBar().showMessage('会话中断：会话进程已退出')
+            self._reset_controls_after_exit()
+            return
         self.state_label.setText(status)
         self.stage_label.setText(f'{status} · {message}' if message else status)
         self.statusBar().showMessage(f'会话状态: {status} · {message[:60]}')
+
+    def _reset_controls_after_exit(self):
+        self._interrupt_process(self.process) if self.process is not None else None
+        self.process = None
+        self.start_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
+        self.finish_button.setEnabled(False)
+        self.mode_combo.setEnabled(True)
+        self._update_mode()
 
 
 def main(args=None) -> int:

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import sys
@@ -393,3 +394,66 @@ class TestBagMessageTypeAutoDetect:
                                   str(SETUP), '--dry-run'])
         plan = session_cli.build_plan(args)
         assert plan['device'] == 'mid360_pcl'
+
+
+class TestBagReplayGuards:
+    """回放限流/看门狗/运行时 QoS 配置（防长时间回放卡死）。"""
+
+    def _bag_with_duration(self, tmp_path, seconds=204.0, custom=True):
+        bag = tmp_path / 'bag'
+        bag.mkdir()
+        meta = (
+            'rosbag2_bagfile_information:\n'
+            '  duration:\n'
+            f'    nanoseconds: {int(seconds * 1e9)}\n'
+            '  topics_with_message_count:\n'
+            '    - topic_metadata:\n'
+            '        name: /livox/lidar\n'
+            f'        type: {("livox_ros_driver2/msg/CustomMsg" if custom else "sensor_msgs/msg/PointCloud2")}\n'
+            '      message_count: 10225\n'
+            '    - topic_metadata:\n'
+            '        name: /livox/imu\n'
+            '        type: sensor_msgs/msg/Imu\n'
+            '      message_count: 40897\n')
+        (bag / 'metadata.yaml').write_text(meta, encoding='utf-8')
+        return bag
+
+    def test_plan_defaults_replay_guards(self, tmp_path):
+        bag = self._bag_with_duration(tmp_path)
+        plan = _plan_for_bag(bag, tmp_path / 'o')
+        assert plan['options']['bag_qos'] == 'best_effort'
+        assert plan['options']['bag_qos_depth'] == 10
+        assert plan['options']['read_ahead'] == 200
+        assert plan['options']['progress_timeout'] == 60.0
+        assert plan['runtime_config'] and plan['runtime_config'].endswith('genz_replay.yaml')
+        # 204 s bag：watchdog 不再固定 300 s，而是 204*1.5+180
+        assert abs(plan['watchdog_seconds'] - (204.0 * 1.5 + 180.0)) < 1.0
+
+    def test_explicit_reliable_keeps_original_config(self, tmp_path):
+        bag = self._bag_with_duration(tmp_path)
+        plan = _plan_for_bag(bag, tmp_path / 'o', '--bag-qos', 'reliable', '--bag-qos-depth', '1000')
+        assert plan['options']['bag_qos'] == 'reliable'
+        assert plan['options']['bag_qos_depth'] == 1000
+        assert plan['runtime_config'] is None
+
+    def test_prepare_bag_runtime_config_overrides_qos(self, tmp_path):
+        bag = self._bag_with_duration(tmp_path)
+        plan = _plan_for_bag(bag, tmp_path / 'o')
+        out = tmp_path / 'out'
+        out.mkdir()
+        args = argparse.Namespace(pgo=False, map_enabled=False, map_voxel=0.0)
+        command = session_cli.prepare_bag_runtime_config(plan, out)
+        target = Path(plan['runtime_config'])
+        assert target.is_file()
+        text = target.read_text(encoding='utf-8')
+        assert 'qos_reliability: best_effort' in text
+        assert 'qos_depth: 10' in text
+        assert 'lidar_type: livox' in text
+        idx = command.index('--config')
+        assert command[idx + 1] == str(target)
+        del args
+
+    def test_progress_timeout_can_be_disabled(self, tmp_path):
+        bag = self._bag_with_duration(tmp_path)
+        plan = _plan_for_bag(bag, tmp_path / 'o', '--progress-timeout', '0')
+        assert plan['options']['progress_timeout'] == 0.0
